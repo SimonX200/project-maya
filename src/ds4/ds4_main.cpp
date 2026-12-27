@@ -432,6 +432,29 @@ static bool reuse_check_on() {
     return on;
 }
 
+// DS4_STAT_LOG (MAYA_DS4_STAT_LOG): mirror the engine's STAT lines to stderr as well. The server pipes the engine's
+// stdout and parses STAT from it, while stderr goes to the engine's log - so the Monitor's lines land there too.
+// stdout stays exactly as it is (no new protocol token). 1: every STAT line (serial: every 8 tokens and the request's
+// end; --parallel: the busy lines and the idle close). 2: only the final ones (the serial request's end, the
+// --parallel idle close). 0, unset or any other value: off (a static int)
+static int stat_log_mode() {
+    static const int mode = [] {
+        const char* v = ds4_env("DS4_STAT_LOG");
+        if (v == nullptr) return 0;
+        if (v[0] == '1' && v[1] == '\0') return 1;
+        if (v[0] == '2' && v[1] == '\0') return 2;
+        return 0;   // (anything else reads as off)
+    }();
+    return mode;
+}
+
+// one STAT line to stderr as DS4_STAT_LOG asks it: `final` marks the lines that close a decode (the serial request's
+// end, the --parallel idle close); mode 1 mirrors every line, mode 2 only the final ones
+static void stat_log(const std::string& line, bool final) {
+    const int mode = stat_log_mode();
+    if (mode == 1 || (mode == 2 && final)) std::fprintf(stderr, "%s\n", line.c_str());
+}
+
 // DS4_DRAFT_COST=1 (MAYA_DS4_DRAFT_COST): DSpark's window by what a verified row costs on this PC, in place of the
 // fixed cut on the product of the confidences (MAYA_DS4_DSPARK_CUM) - the cost-aware window of
 // maya/spec/draft_policy.hpp.  Under the floor on each draft's own confidence (dspark_conf), a request alone verifies
@@ -1542,11 +1565,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                      sx = (double) (s.stream_experts - s_dec.stream_experts),
                      hx = (double) (s.helper_experts - s_dec.helper_experts);
         std::string out = "STAT";
-        char b[160];
+        char b[256];   // (room for the longest key block below with wide counter values)
         std::snprintf(b, sizeof b, " tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f ram=%.3f promo=%.3f engram_ms=%.3f",
                       ms > 0 ? 1000.0 * (double) produced / ms : 0.0, produced > 0 ? ms / (double) produced : 0.0,
                       ex > 0 ? 1.0 - (cx + sx + hx) / ex : 1.0, cx / fed, (double) (s.ram_experts - s_dec.ram_experts) / fed,
                       (double) (s.swaps - s_dec.swaps) / fed, (s.engram_ms - s_dec.engram_ms) / fed);
+        out += b;
+        // (the CPU lane's share of a token, per produced token like ms_tok: lane_ms the time the lane's calls took -
+        //  Stats::cpu_ms, accumulated in the decode and the host-routed paths - and lane_idle the rest of the token's
+        //  time outside them; the two add up to ms_tok. Output only - no counter or numeric change)
+        const double ms_tok = produced > 0 ? ms / (double) produced : 0.0;
+        const double lane_ms = produced > 0 ? std::max(0.0, (s.cpu_ms - s_dec.cpu_ms) / (double) produced) : 0.0;
+        std::snprintf(b, sizeof b, " lane_ms=%.3f lane_idle=%.3f", lane_ms, std::max(0.0, ms_tok - lane_ms));
         out += b;
         if (sx > 0) {   // (the PCIe lane: experts a token streamed to the GPU)
             std::snprintf(b, sizeof b, " pcie=%.3f", sx / fed);
@@ -2297,8 +2327,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // read (Linux), the n-gram memory's (Engram) read time a token, the drafts' acceptance
         const maya::ds4::Stats s_dec = m.stats();
         const long long io_dec = io_read_bytes();
-        auto stat_line = [&]() {
-            std::printf("%s\n", stat_text(t1, s_dec, io_dec, produced, d_off, d_acc).c_str());
+        // (DS4_STAT_LOG mirrors the line to stderr too; `final` marks the request's end - the only line mode 2 mirrors)
+        auto stat_line = [&](bool final) {
+            const std::string st = stat_text(t1, s_dec, io_dec, produced, d_off, d_acc);
+            std::printf("%s\n", st.c_str());
+            stat_log(st, final);
         };
         // (#363: the budget was the GLM engine's only - DeepSeek reasoned past it to max_tokens.  A round never runs
         //  past the budget, and the round at it is a plain step whose next token, not fed yet, becomes think_end)
@@ -2323,7 +2356,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (lk) lk->sfx.append(tok);
             if (in_think && tok == r.think_end) in_think = false;   // (closed: by the model, or by the budget)
             else if (in_think && r.soft_check(tok, produced)) r.soft_hit = true;   // (#746: closed like the budget)
-            if (produced % 8 == 0) stat_line();
+            if (produced % 8 == 0) stat_line(false);
             std::fflush(stdout);
             bool end = false;
             for (int e : eos) end = end || tok == e;
@@ -2375,7 +2408,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (dump_f != nullptr) std::fflush(dump_f);
         // (a stop within accepted drafts leaves the state past it: the next prompt shares less with it, and goes back to
         //  the checkpoint at this prompt's end)
-        stat_line();
+        stat_line(true);
         const double t2 = now_ms();
         if (turn_trace)
             std::fprintf(stderr, "maya ds4 serve: trace got=%.1f parsed=%.1f read_start=%.1f read_end=%.1f first_t=%.1f end=%.1f\n",
@@ -2995,6 +3028,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::string st = stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0);
                 st += " active=" + std::to_string(acts.size()) + turns_text();
                 std::printf("%s\n", st.c_str());
+                stat_log(st, false);
             }
             std::fflush(stdout);
             // pipelined rounds (MAYA_DS4_PIPE, above): this round's ready conversations submitted, the older group taken
@@ -3462,8 +3496,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return;
             }
             if (busy_t1 > 0) {   // (idle again: the totals as they end, #1352 - the last STAT can be up to 7 tokens old)
-                std::printf("%s active=0%s\n", stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0).c_str(),
-                            turns_text().c_str());
+                const std::string st = stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0) + " active=0" + turns_text();
+                std::printf("%s\n", st.c_str());
+                stat_log(st, true);   // (the idle close: DS4_STAT_LOG=2 mirrors it)
                 std::fflush(stdout);
                 busy_t1 = 0;
             }

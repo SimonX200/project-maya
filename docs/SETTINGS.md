@@ -1217,6 +1217,15 @@ done with a prompt run (50 ms, the progress line keeps its 50 ms).
 | `DS4_TURN_TRACE` | off | `1`: a line a request with the engine's clock marks |
 | `DS4_RUN_POLL_MS` | 50 | 1-50: how often the engine looks whether a prompt run's GPUs are done |
 
+`DS4_STAT_LOG` (or `MAYA_DS4_STAT_LOG`) mirrors the engine's `STAT` lines - the Monitor's decode lines - to stderr,
+the engine's log; the server parses `STAT` from the engine's stdout, so the mirror changes nothing there. Every `STAT`
+line now also carries `lane_ms=` and `lane_idle=` per produced token: the CPU lane's call time and the rest of the
+token's time outside those calls, both clamped at 0 (`lane_ms + lane_idle` is `ms_tok=` unless `lane_ms` exceeded it).
+
+| Setting | Default | |
+| --- | --- | --- |
+| `DS4_STAT_LOG` (or `MAYA_DS4_STAT_LOG`) | off | `1`: every `STAT` line to stderr; `2`: only the ones that close a decode (the serial request's end, `--parallel`'s idle close); any other value: off |
+
 ## DeepSeek: choosing the drafter GPU group (experimental)
 
 With several GPU groups, the DSpark drafter normally occupies the first group's lead GPU. Set
