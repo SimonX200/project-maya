@@ -20,10 +20,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 900 rows of its setting tables name a setting (ds4 277, hy4 142, ik2 83, ling 1, maya 241, mm3 45, shared 111); 1 more names none and is not an item (`Models page: Refusal ablation`). 791 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (791).
+- docs/SETTINGS.md: 930 rows of its setting tables name a setting (ds4 280, hy4 143, ik2 85, ling 1, maya 241, mm3 45, shared 135); 1 more names none and is not an item (`Models page: Refusal ablation`). 821 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (821).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
-Rows: 126 (done 32, partial 23, planned 35, open 2, n/a 34).
+Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
 
 ## 2. The rows
 
@@ -101,15 +101,20 @@ Rows: 126 (done 32, partial 23, planned 35, open 2, n/a 34).
 | `model-pack` | A converted pack directory as the model (--pack) | maya, ds4, mm3, hy4 | n/a: maya-qwen4moe reads the GGUF in place with --model (plan 5.2); serve/models.py's pack_of takes the in-place GGUF as for ik2 and ling (3B) | - | - | - | - | - | - | - |
 | `models-family` | serve/models.py per family: the settings shown and applied, the choices, the description, the trained context, the pack, CONTEXT_TESTED | maya, ds4, mm3, hy4, ik2, ling | done | `code:serve/models.py:qwen4moe`, `file:serve/test_qwen4moe_models.py` | `serve/test_qwen4moe_models.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `mtp-drafting` | MTP speculative decoding with the model's own head, a verify window of N drafts in one pass (--mtp, --mtp-max-t, --mtp-window, --mtp-check); INFO mtp, mtp_max | maya, hy4, ling | partial: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts), the same greedy tokens as without drafts (test_draft.cpp; the harness's row f, MTP on vs off); on the CPU reference only - the GPU backends: 3A (MTP speculative decoding) in 4.1-4.7; a --mtp-check mode comes with 3A's check modes | `key:mtp`, `gen:spec_mtp`, `gen:spec` | `tests/qwen4moe/test_draft.cpp`, `tools/test_qwen4moe_hw_validate.py` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9) |
+| `nc-idx-fast` | NemoChonk Nano's fused index scoring with exact top-k, and the adaptive index stripe across GPUs | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-idx-pool` | NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
+| `nc-iq-dense-tc` | NemoChonk Nano's IQ / K-quant dense matrices on the tensor cores in prompt reading | - | n/a: maya-nemochonk's own engine path (CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-kv-host-shared` | NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned buffers | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-kv-stage` | NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) | - | n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming) | - | - | - | - | - | - | - |
 | `nc-mtp-draft-vocab` | NemoChonk Nano's short output head for the tensor-parallel MTP drafts | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-parallel-batch` | NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations | - | n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path | - | - | - | - | - | - | - |
 | `nc-prefix-share` | NemoChonk Nano's prefix share across conversations | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
+| `nc-q8-float` | NemoChonk Nano's Q8_0 dense matrices read with FP32 activations at 1 to 8 rows | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
+| `nc-reserve-external` | NemoChonk Nano: other programs' VRAM counted inside the load reserve | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-small-step-kernels` | NemoChonk Nano's decode kernels for steps of 3 to 8 rows (BF16 row groups, routed MXFP4 experts) | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-ssd-prefill` | NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH) | - | n/a: maya-nemochonk's own SSD-tier expert staging and opt-in prefill acceleration | - | - | - | - | - | - | - |
 | `nc-startup` | NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
+| `nc-think-off` | NemoChonk Nano's opt-in thinking-off prefill for Mistral 5 Nano (MAYA_NC_THINK_OFF) | - | n/a: server-side opt-in for Mistral 5 Nano's chat template (which has no off level); maya-qwen4moe's template has native enable_thinking=false | - | - | - | - | - | - | - |
 | `nc-tp-idx0` | NemoChonk Nano's TP sparse index on GPU 0 only, selections broadcast over P2P (MAYA_NC_TP_IDX0) | - | n/a: maya-nemochonk's own sparse indexer under tensor parallel (a CUDA-only opt-in) | - | - | - | - | - | - | - |
 | `nc-vision-gpu` | NemoChonk Nano's vision tower GPU choice and picture cache budget (MAYA_NC_VISION_GPU, MAYA_NC_VISION_CACHE_MIB) | - | n/a: maya-nemochonk's own on-demand vision tower and host picture cache | - | - | - | - | - | - | - |
 | `numa` | NUMA placement of the CPU lane and its memory | maya, ds4, ik2 | partial: the OS layer reads the host's NUMA nodes, CPU groups and affinity and is tested (tests/qwen4moe/test_os.cpp test_numa / test_groups / test_affinity); nothing places the CPU lane or its memory yet - the layer is not linked into the engine: GPU backend (G12), 3A (NUMA placement) | `file:src/qwen4moe/q4_os.h` | `tests/qwen4moe/test_os.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
@@ -281,7 +286,7 @@ Drafting chosen at the start: --drafting auto\|on\|off (measured on the model's 
 
 maya-ds4's own switches: kernels, launches, streams, tensor-parallel internals, loading, traces
 
-- docs/SETTINGS.md: 148 rows: `DS4_AI_RUN`, `DS4_AR_F16`, `DS4_AR_HOST_PIN`, `DS4_AR_P2P`, `DS4_AR_ZC_BLOCKS`, `DS4_ATTN_SM120A`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_EG_Q8`, `DS4_EG_TP`, `DS4_FAST_IQ1S, DS4_FAST_IQ1M, DS4_FAST_IQ2XXS`, `DS4_FLOW_COPY_DMA`, `DS4_FUSED_MOE_ACC`, `DS4_GATE_BLAS`, `DS4_HC_BF16`, `DS4_HC_INV_REUSE`, `DS4_INDEX_SM120A`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IO_IOCP`, `DS4_IO_QD`, `DS4_IO_QD_PRE`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_MOE_SLAB_AR`, `DS4_MOE_T1_OL`, `DS4_MTP_GRAPH`, `DS4_MX_FAST_FMA`, `DS4_MX_FMA_UNGUARDED`, `DS4_MX_FMA_VERIFY`, `DS4_MX_SSSE3`, `DS4_PEER_AR_PROBE_MS`, `DS4_PIN_HEADROOM_GB`, `DS4_PREFILL_CPU_EXPERTS`, `DS4_PREROT_DOWN`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_SFX_EXT`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_ROT_BAL`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TREE_SPEC`, `DS4_TURN_TRACE`, `DS4_UNPACK_SM120A`, `DS4_XFER_TIMEOUT_S`, `DS4_YOCO_CACHE`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_BATCH_MARKED_TAIL`, `MAYA_DS4_BF16_ROWS`, `MAYA_DS4_BF16_TC`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PART_MIN`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_DSPARK_AUTO_YIELD`, `MAYA_DS4_ENGRAM_PIN_THREADS`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FAT_MXFP4`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_FLY_MIN_P`, `MAYA_DS4_FLY_STATS`, `MAYA_DS4_FLY_TOPK`, `MAYA_DS4_FLY_WINDOW`, `MAYA_DS4_GRAPHS`, `MAYA_DS4_GRAPHS_DEBUG`, `MAYA_DS4_GRAPHS_FUSE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HIP_PEER_AR_DECODE`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_INDEX_TC_MIN_N`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LANE_PAR_QUANT`, `MAYA_DS4_LAST_WINDOW`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MTP_QUANT, DS4_MTP_QUANT`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_READAHEAD_PICKED`, `MAYA_DS4_REUSE_CHECK`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_ROUTE_PRIOR, DS4_ROUTE_PRIOR`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SKIP_KEEP_MIN`, `MAYA_DS4_SKIP_TOPP`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_ERROR`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_TRUNK_HOST_TIMING`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
+- docs/SETTINGS.md: 151 rows: `DS4_AI_RUN`, `DS4_AR_F16`, `DS4_AR_HOST_PIN`, `DS4_AR_P2P`, `DS4_AR_ZC_BLOCKS`, `DS4_ATTN_SM120A`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_EG_Q8`, `DS4_EG_TP`, `DS4_FAST_IQ1S, DS4_FAST_IQ1M, DS4_FAST_IQ2XXS`, `DS4_FLOW_COPY_DMA`, `DS4_FUSED_MOE_ACC`, `DS4_GATE_BLAS`, `DS4_HC_BF16`, `DS4_HC_INV_REUSE`, `DS4_INDEX_SM120A`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IO_IOCP`, `DS4_IO_QD`, `DS4_IO_QD_PRE`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_MOE_SLAB_AR`, `DS4_MOE_T1_OL`, `DS4_MTP_GRAPH`, `DS4_MX_FAST_FMA`, `DS4_MX_FMA_UNGUARDED`, `DS4_MX_FMA_VERIFY`, `DS4_MX_SSSE3`, `DS4_PEER_AR_PROBE_MS`, `DS4_PIN_HEADROOM_GB`, `DS4_PREFILL_CPU_EXPERTS`, `DS4_PREROT_DOWN`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_SFX_EXT`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_PRIO`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_ROT_BAL`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TREE_SPEC`, `DS4_TURN_TRACE`, `DS4_UNPACK_SM120A`, `DS4_XFER_TIMEOUT_S`, `DS4_YOCO_CACHE`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_BATCH_MARKED_TAIL`, `MAYA_DS4_BF16_ROWS`, `MAYA_DS4_BF16_TC`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PART_MIN`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_DSPARK_AUTO_YIELD`, `MAYA_DS4_ENGRAM_PIN_THREADS`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FAT_MXFP4`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_FLY_MIN_P`, `MAYA_DS4_FLY_STATS`, `MAYA_DS4_FLY_TOPK`, `MAYA_DS4_FLY_WINDOW`, `MAYA_DS4_GRAPHS`, `MAYA_DS4_GRAPHS_DEBUG`, `MAYA_DS4_GRAPHS_FUSE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HIP_PEER_AR_DECODE`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_INDEX_TC_MIN_N`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LANE_PAR_QUANT`, `MAYA_DS4_LAST_WINDOW`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MTP_QUANT, DS4_MTP_QUANT`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PARALLEL_LOOKUP`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_READAHEAD_PICKED`, `MAYA_DS4_REUSE_CHECK`, `MAYA_DS4_RHELPER_TP`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_ROUTE_PRIOR, DS4_ROUTE_PRIOR`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SKIP_KEEP_MIN`, `MAYA_DS4_SKIP_TOPP`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_ERROR`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_TRUNK_HOST_TIMING`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
 
 ### dump-logits
 
@@ -432,7 +437,7 @@ A helper GPU for the experts VRAM leaves over (ds4 MAYA_DS4_HELPER*, GLM's exper
 maya-hy4's own switches
 
 - Flags: `--pin-engram` (hy4), `--pin-experts` (hy4)
-- docs/SETTINGS.md: 76 rows: `--lookup, HY4_LOOKUP`, `HY4_ATTN_4BIT_FAST`, `HY4_ATTN_FLASH_4BIT`, `HY4_ATTN_TC, HY4_ATTN_FLASH, HY4_SOFTMAX_WARP, HY4_ATTN_PAD8`, `HY4_ATTN_WIN_WMMA, HY4_ATTN_WIN_F16, HY4_ATTN_WMMA_G`, `HY4_ATTN_WMMA, HY4_IX_WMMA`, `HY4_CREW_SPIN_MS`, `HY4_DENSE_MAX`, `HY4_DUMP`, `HY4_EV_POLL_US`, `HY4_FAT_ROWS`, `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_TP_HAND_INLINE, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS`, `HY4_INJECT, HY4_INJECT_FROM, HY4_SAVE`, `HY4_IX_FORK, HY4_ATTN_FORK`, `HY4_IX_GEMM, HY4_IX_GEMM_FROM`, `HY4_IX_SPLIT, HY4_IX_SPLIT_FROM`, `HY4_LAST_ALONE`, `HY4_LAT16`, `HY4_LEND`, `HY4_LEND_ASYNC`, `HY4_LEND_LOG`, `HY4_LEND_MTP`, `HY4_LEND_NOSTAGE`, `HY4_LEND_THREADS`, `HY4_LOGIT_HASH`, `HY4_LT`, `HY4_LT_STORE`, `HY4_MEASURE, HY4_MEASURE_IDS, HY4_MEASURE_S`, `HY4_NARROW`, `HY4_NO_WARMUP`, `HY4_PF_ATTN_EARLY, HY4_PF_SMALL`, `HY4_PF_BLOCKS`, `HY4_PP`, `HY4_PP_KEEP_MB`, `HY4_PREFETCH`, `HY4_PROF`, `HY4_PSTREAM`, `HY4_PULL_BLOCKS, HY4_PUB_BLOCKS`, `HY4_Q4X`, `HY4_Q4X_GB`, `HY4_Q8_FUSE, HY4_FFN_FORK, HY4_EG_EARLY, HY4_GEMV56, HY4_GEMV_AHEAD, HY4_GROUP_PAR2, HY4_RMS_AHEAD, MAYA_IQ_MV56, MAYA_IQ_NE56, MAYA_IQ_DN_RW4, MAYA_IQ_Q8_WIDE`, `HY4_RDNA_FUSED, HY4_FUSED_MIN_T`, `HY4_ROUTE`, `HY4_ROUTER_SORT`, `HY4_ROW_TOP_HOST`, `HY4_SPARSE, HY4_SPARSE_SUB, HY4_SPARSE_FRAC`, `HY4_STREAM_PIPE`, `HY4_SUM_PER`, `HY4_TP_CHECK`, `HY4_TP_DOWN`, `HY4_TP_EV, HY4_TP_EV_M`, `HY4_TP_EXPERTS`, `HY4_TP_F32`, `HY4_TP_FFN0_FAST`, `HY4_TP_HEAD`, `HY4_TP_HEAD_UNITS`, `HY4_TP_HELPER`, `HY4_TP_HOT`, `HY4_TP_LANE`, `HY4_TP_LATENT_SUM`, `HY4_TP_MIXED`, `HY4_TP_NO_STAGGER, HY4_TP_ONE_BLOCK, HY4_TP_PULL_MAIN`, `HY4_TP_PROF`, `HY4_TP_PSTREAM`, `HY4_TP_PSTREAM_ASYNC`, `HY4_TP_RESPECT_AFFINITY`, `HY4_TP_SKIP_SUM, HY4_TP_SKIP_COPY`, `HY4_TP_STAGE_REUSE`, `HY4_TP_STAGE_SLOTS`, `HY4_TP_SUM_STREAM`, `MAYA_IQ_DN_PAIR`, `MAYA_IQ_MV8`, `MAYA_IQ_MV_REG`, `MAYA_IQ_MV_REG_MIN, MAYA_IQ_MV_REG_THREADS`, `MAYA_IQ_MV_RW`, `MAYA_IQ_MV_SPLIT16, HY4_GROUP_CAP, HY4_WARM_WINDOWS`
+- docs/SETTINGS.md: 77 rows: `--lookup, HY4_LOOKUP`, `HY4_ATTN_4BIT_FAST`, `HY4_ATTN_FLASH_4BIT`, `HY4_ATTN_TC, HY4_ATTN_FLASH, HY4_SOFTMAX_WARP, HY4_ATTN_PAD8`, `HY4_ATTN_WIN_WMMA, HY4_ATTN_WIN_F16, HY4_ATTN_WMMA_G`, `HY4_ATTN_WMMA, HY4_IX_WMMA`, `HY4_CREW_SPIN_MS`, `HY4_DENSE_MAX`, `HY4_DUMP`, `HY4_EV_POLL_US`, `HY4_FAT_ROWS`, `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS`, `HY4_INJECT, HY4_INJECT_FROM, HY4_SAVE`, `HY4_IX_FORK, HY4_ATTN_FORK`, `HY4_IX_GEMM, HY4_IX_GEMM_FROM`, `HY4_IX_SPLIT, HY4_IX_SPLIT_FROM`, `HY4_LAST_ALONE`, `HY4_LAT16`, `HY4_LEND`, `HY4_LEND_ASYNC`, `HY4_LEND_LOG`, `HY4_LEND_MTP`, `HY4_LEND_NOSTAGE`, `HY4_LEND_THREADS`, `HY4_LOGIT_HASH`, `HY4_LT`, `HY4_LT_STORE`, `HY4_MEASURE, HY4_MEASURE_IDS, HY4_MEASURE_S`, `HY4_NARROW`, `HY4_NO_WARMUP`, `HY4_PF_ATTN_EARLY, HY4_PF_SMALL`, `HY4_PF_BLOCKS`, `HY4_PP`, `HY4_PP_KEEP_MB`, `HY4_PREFETCH`, `HY4_PROF`, `HY4_PSTREAM`, `HY4_PULL_BLOCKS, HY4_PUB_BLOCKS`, `HY4_Q4X`, `HY4_Q4X_GB`, `HY4_Q8_FUSE, HY4_FFN_FORK, HY4_EG_EARLY, HY4_GEMV56, HY4_GEMV_AHEAD, HY4_GROUP_PAR2, HY4_RMS_AHEAD, MAYA_IQ_MV56, MAYA_IQ_NE56, MAYA_IQ_DN_RW4, MAYA_IQ_Q8_WIDE`, `HY4_RDNA_FUSED, HY4_FUSED_MIN_T`, `HY4_ROUTE`, `HY4_ROUTER_SORT`, `HY4_ROW_TOP_HOST`, `HY4_SPARSE, HY4_SPARSE_SUB, HY4_SPARSE_FRAC`, `HY4_STREAM_PIPE`, `HY4_SUM_PER`, `HY4_TP_CHECK`, `HY4_TP_DOWN`, `HY4_TP_EV, HY4_TP_EV_M`, `HY4_TP_EXPERTS`, `HY4_TP_F32`, `HY4_TP_FFN0_FAST`, `HY4_TP_HAND_INLINE`, `HY4_TP_HEAD`, `HY4_TP_HEAD_UNITS`, `HY4_TP_HELPER`, `HY4_TP_HOT`, `HY4_TP_LANE`, `HY4_TP_LATENT_SUM`, `HY4_TP_MIXED`, `HY4_TP_NO_STAGGER, HY4_TP_ONE_BLOCK, HY4_TP_PULL_MAIN`, `HY4_TP_PROF`, `HY4_TP_PSTREAM`, `HY4_TP_PSTREAM_ASYNC`, `HY4_TP_RESPECT_AFFINITY`, `HY4_TP_SKIP_SUM, HY4_TP_SKIP_COPY`, `HY4_TP_STAGE_REUSE`, `HY4_TP_STAGE_SLOTS`, `HY4_TP_SUM_STREAM`, `MAYA_IQ_DN_PAIR`, `MAYA_IQ_MV8`, `MAYA_IQ_MV_REG`, `MAYA_IQ_MV_REG_MIN, MAYA_IQ_MV_REG_THREADS`, `MAYA_IQ_MV_RW`, `MAYA_IQ_MV_SPLIT16, HY4_GROUP_CAP, HY4_WARM_WINDOWS`
 
 ### identity
 
@@ -444,7 +449,7 @@ Who the engine is on its INFO lines: engine (its version), engine_kind, arch
 
 maya-ik2's own switches
 
-- docs/SETTINGS.md: 44 rows: `IK2_AHEAD`, `IK2_ALLOC`, `IK2_ARCH`, `IK2_ARC_TUNE`, `IK2_ATTN_MMA`, `IK2_ATTN_RDNA`, `IK2_ATTN_S8`, `IK2_BATCH_PREFILL`, `IK2_BLOCK, IK2_BLOCK_CHECK`, `IK2_CAND`, `IK2_COLS_AHEAD, IK2_ATTN_TOKS, IK2_ATTN_SHARE, IK2_GATE_TOKS, IK2_BLOCK_FUSE`, `IK2_DENSE`, `IK2_EXPERT_MMA, IK2_EXPERT_MMA_SPLIT, IK2_EXPERT_MMA_SPLIT_DOWN`, `IK2_FAST`, `IK2_FLASH, IK2_MV, IK2_GROUP, IK2_OVERLAP, IK2_PREFETCH, IK2_SCAN, IK2_RELB, IK2_BORROW`, `IK2_HFETCH`, `IK2_HOST`, `IK2_HOST_STAGE`, `IK2_IQ_FAST`, `IK2_KEEP_EST`, `IK2_OFF`, `IK2_PART`, `IK2_PART_WIN`, `IK2_PEER_DIRECT_SIGNAL`, `IK2_PF_P`, `IK2_PROF, IK2_STATS`, `IK2_Q6_COLS`, `IK2_Q6_ONE`, `IK2_RG_SLOTS`, `IK2_ROOM1_MB`, `IK2_SPEC_PROF, IK2_BLOCK_WARM, IK2_WINDOW_CHECK`, `IK2_SPLIT_EARLY`, `IK2_SPLIT_PIN`, `IK2_SPLIT_TP`, `IK2_SUP`, `IK2_TRACE, IK2_POP_OUT, IK2_FORCE, IK2_LOGITS_OUT, IK2_MARGIN, IK2_VERIFY_CHECK, IK2_UP_MS, IK2_ALLOC_THREADS`, `IK2_TWO`, `IK2_TWO_GRAPH`, `IK2_UNSUPPORTED`, `IK2_VRAM_TRACE`, `IK2_WGMMA`, `IK2_WIN_PICKS`, `IK2_WLEND, IK2_WLEND_CHECK`, `IK2_XE_ATTN`
+- docs/SETTINGS.md: 46 rows: `IK2_AHEAD`, `IK2_ALLOC`, `IK2_ARCH`, `IK2_ARC_TUNE`, `IK2_ATTN_MMA`, `IK2_ATTN_RDNA`, `IK2_ATTN_S8`, `IK2_BATCH_PREFILL`, `IK2_BLOCK, IK2_BLOCK_CHECK`, `IK2_CAND`, `IK2_CAPE_POOL`, `IK2_CASE_SKIP`, `IK2_COLS_AHEAD, IK2_ATTN_TOKS, IK2_ATTN_SHARE, IK2_GATE_TOKS, IK2_BLOCK_FUSE`, `IK2_DENSE`, `IK2_EXPERT_MMA, IK2_EXPERT_MMA_SPLIT, IK2_EXPERT_MMA_SPLIT_DOWN`, `IK2_FAST`, `IK2_FLASH, IK2_MV, IK2_GROUP, IK2_OVERLAP, IK2_PREFETCH, IK2_SCAN, IK2_RELB, IK2_BORROW`, `IK2_HFETCH`, `IK2_HOST`, `IK2_HOST_STAGE`, `IK2_IQ_FAST`, `IK2_KEEP_EST`, `IK2_OFF`, `IK2_PART`, `IK2_PART_WIN`, `IK2_PEER_DIRECT_SIGNAL`, `IK2_PF_P`, `IK2_PROF, IK2_STATS`, `IK2_Q6_COLS`, `IK2_Q6_ONE`, `IK2_RG_SLOTS`, `IK2_ROOM1_MB`, `IK2_SPEC_PROF, IK2_BLOCK_WARM, IK2_WINDOW_CHECK`, `IK2_SPLIT_EARLY`, `IK2_SPLIT_PIN`, `IK2_SPLIT_TP`, `IK2_SUP`, `IK2_TRACE, IK2_POP_OUT, IK2_FORCE, IK2_LOGITS_OUT, IK2_MARGIN, IK2_VERIFY_CHECK, IK2_UP_MS, IK2_ALLOC_THREADS`, `IK2_TWO`, `IK2_TWO_GRAPH`, `IK2_UNSUPPORTED`, `IK2_VRAM_TRACE`, `IK2_WGMMA`, `IK2_WIN_PICKS`, `IK2_WLEND, IK2_WLEND_CHECK`, `IK2_XE_ATTN`
 
 ### ik2-path-info
 
@@ -575,7 +580,7 @@ Prompt-lookup / suffix n-gram drafting (--suffix-draft, ling --lookup / --lookah
 - Flags: `--lookahead` (ling), `--lookup` (hy4, ling), `--lookup-hot` (hy4), `--lookup-match` (hy4), `--lookup-max` (hy4), `--suffix-draft` (maya, ds4, mm3)
 - INFO / STAT keys: `lookup` (maya, ik2)
 - GEN keys: `lookup` (ling)
-- docs/SETTINGS.md: 7 rows: `--lookup-max`, `--suffix-draft`, `--suffix-draft`, `MAYA_DS4_LOOKUP_TRUST`, `MAYA_GLM_NGRAM_DRAFT`, `MAYA_MM3_LOOKUP_TRUST`, `ngram`
+- docs/SETTINGS.md: 8 rows: `--lookup-max`, `--suffix-draft`, `--suffix-draft`, `MAYA_DS4_LOOKUP_TRUST`, `MAYA_GLM_NGRAM_DRAFT`, `MAYA_MM3_LOOKUP_TRUST`, `MAYA_NC_LOOKUP_JSON`, `ngram`
 
 ### max-context
 
@@ -657,11 +662,23 @@ MTP speculative decoding with the model's own head, a verify window of N drafts 
 - INFO / STAT keys: `mtp` (maya, hy4, ling), `mtp_max` (maya)
 - docs/SETTINGS.md: 17 rows: `--mtp`, `--mtp`, `--mtp-max-t`, `HY4_MTP_FULL`, `HY4_MTP_Q4K`, `HY4_MTP_SYNC`, `MAYA_GLM_MTP_DECODE`, `MAYA_GLM_MTP_GGUF`, `MAYA_GLM_MTP_HEAD_SPLIT, MAYA_GLM_MTP_HEAD_SPLIT_CHECK`, `MAYA_GLM_MTP_KEEP`, `MAYA_GLM_MULTI_MTP`, `MAYA_GLM_MULTI_MTP_MAX`, `MAYA_GLM_MULTI_MTP_ROWS`, `MAYA_GLM_MULTI_MTP_VOCAB`, `MAYA_GLM_SPEC_HEAD`, `MAYA_GLM_SPEC_WIN`, `mtp_keep`
 
+### nc-idx-fast
+
+NemoChonk Nano's fused index scoring with exact top-k, and the adaptive index stripe across GPUs
+
+- docs/SETTINGS.md: 10 rows: `MAYA_NC_IDX_FAST`, `MAYA_NC_IDX_FAST_ROWS`, `MAYA_NC_IDX_FAST_TPC`, `MAYA_NC_IDX_POOL_FOCUS`, `MAYA_NC_IDX_POOL_FOCUS_GPU`, `MAYA_NC_IDX_SEL_DUMP`, `MAYA_NC_IDX_STRIPE`, `MAYA_NC_IDX_STRIPE_AT`, `MAYA_NC_IDX_STRIPE_XROWS`, `MAYA_NC_IDX_TIMING`
+
 ### nc-idx-pool
 
 NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap
 
 - docs/SETTINGS.md: 12 rows: `MAYA_NC_BATCH_3072`, `MAYA_NC_GRAPH_MAX_PER_SEQ`, `MAYA_NC_IDX_OWNERS`, `MAYA_NC_IDX_POOL`, `MAYA_NC_IDX_POOL_FLOOR_TOKENS`, `MAYA_NC_IDX_POOL_MIB`, `MAYA_NC_IDX_POOL_MIN_TOKENS`, `MAYA_NC_KV_RESIDENT_CLAMP`, `MAYA_NC_KV_STAGE_EAGER`, `MAYA_NC_KV_STAGE_SHRINK`, `MAYA_NC_MTP_IDX_OWN`, `MAYA_NC_WS_ALIAS`
+
+### nc-iq-dense-tc
+
+NemoChonk Nano's IQ / K-quant dense matrices on the tensor cores in prompt reading
+
+- docs/SETTINGS.md: 1 row: `MAYA_NC_IQ_DENSE_TC`
 
 ### nc-kv-host-shared
 
@@ -685,13 +702,25 @@ NemoChonk Nano's short output head for the tensor-parallel MTP drafts
 
 NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations
 
-- docs/SETTINGS.md: 5 rows: `MAYA_NC_BATCH`, `MAYA_NC_BATCH_NUCLEUS`, `MAYA_NC_PAR_DRAFT_MAX`, `MAYA_NC_PREFILL_INTERLEAVE`, `MAYA_NC_SEQ_PREALLOC`
+- docs/SETTINGS.md: 13 rows: `MAYA_NC_BATCH`, `MAYA_NC_BATCH_DRAFT`, `MAYA_NC_BATCH_DRAFT_STATS`, `MAYA_NC_BATCH_GRAPH`, `MAYA_NC_BATCH_GRAPH_LOG`, `MAYA_NC_BATCH_GRAPH_MAX`, `MAYA_NC_BATCH_GRAPH_WIN`, `MAYA_NC_BATCH_MERGE`, `MAYA_NC_BATCH_NUCLEUS`, `MAYA_NC_GDP_MERGE`, `MAYA_NC_PAR_DRAFT_MAX`, `MAYA_NC_PREFILL_INTERLEAVE`, `MAYA_NC_SEQ_PREALLOC`
 
 ### nc-prefix-share
 
 NemoChonk Nano's prefix share across conversations
 
 - docs/SETTINGS.md: 2 rows: `MAYA_NC_PREFIX_SHARE`, `MAYA_NC_PREFIX_WAIT`
+
+### nc-q8-float
+
+NemoChonk Nano's Q8_0 dense matrices read with FP32 activations at 1 to 8 rows
+
+- docs/SETTINGS.md: 1 row: `MAYA_NC_Q8_FLOAT`
+
+### nc-reserve-external
+
+NemoChonk Nano: other programs' VRAM counted inside the load reserve
+
+- docs/SETTINGS.md: 2 rows: `MAYA_NC_EXTERNAL_MIB_PER_GPU`, `MAYA_NC_RESERVE_COVERS_EXTERNAL`
 
 ### nc-small-step-kernels
 
@@ -710,6 +739,12 @@ NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_H
 NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back
 
 - docs/SETTINGS.md: 5 rows: `MAYA_NC_PREFAULT`, `MAYA_NC_SEQ_PREALLOC_BG`, `MAYA_NC_SLOT_CHECK_AT_LOAD`, `MAYA_NC_UNMAP_BG`, `MAYA_NC_UPLOAD_THREADS`
+
+### nc-think-off
+
+NemoChonk Nano's opt-in thinking-off prefill for Mistral 5 Nano (MAYA_NC_THINK_OFF)
+
+- docs/SETTINGS.md: 1 row: `MAYA_NC_THINK_OFF`
 
 ### nc-tp-idx0
 
@@ -869,7 +904,7 @@ The server's stdio protocol (--serve): INFO, READY, GEN, PP, T, STAT, DONE, ERR,
 
 The model APIs (OpenAI, Anthropic, Responses, Maya) with streaming, tool calls, stop and the loop guard - all four APIs, streaming, tools, stop and the loop guard against the fake engine (serve/test_qwen4moe_api.py) and, opt-in, against maya-qwen4moe itself (serve/test_qwen4moe_api_engine.py: MAYA_TEST_Q4_ENGINE, MAYA_TEST_Q4_GGUF); the loop guard's one divergence - the fragment-storm detector and the answer-salad guard, only for an engine whose INFO engine_kind is qwen4moe (Service._qwen4moe_guard) - is serve/test_qwen4moe_fragments.py
 
-- docs/SETTINGS.md: 4 rows: `MAYA_GLM_LOOP_THINK, MAYA_GLM_LOOP_ANSWER`, `MAYA_LOOP_GUARD`, `MAYA_LOOP_GUARD_COLLAPSE_MAX`, `MAYA_LOOP_GUARD_MEMO`
+- docs/SETTINGS.md: 4 rows: `MAYA_GLM_LOOP_THINK, MAYA_GLM_LOOP_ANSWER`, `MAYA_LOOP_GUARD, MAYA_LOOP_P_MAX`, `MAYA_LOOP_GUARD_COLLAPSE_MAX`, `MAYA_LOOP_GUARD_MEMO`
 - Branches: 1 in `serve/server.py:Service._qwen4moe_guard`
 
 ### server-engine-timing
@@ -1346,7 +1381,7 @@ A key's kind: INFO or STAT (a line that starts with the word), fragment (a piece
 | `engine_kind` | maya (INFO), ds4 (INFO), mm3 (INFO), hy4 (INFO), ik2 (INFO), ling (INFO) | identity |
 | `engram_layers` | ds4 (INFO) | ple-table |
 | `engram_lookups` | ds4 (INFO) | ple-table |
-| `engram_ms` | ds4 (fragment), hy4 (fragment) | ple-table |
+| `engram_ms` | ds4 (fragment), hy4 (STAT/fragment) | ple-table |
 | `expert_cache_mib` | maya (INFO), ling (INFO) | expert-vram-tier |
 | `expert_slots` | maya (INFO), ds4 (INFO), mm3 (INFO), hy4 (INFO), ling (INFO) | experts-info |
 | `experts` | maya (INFO), mm3 (INFO), hy4 (INFO), ik2 (INFO), ling (INFO) | experts-info |
@@ -1738,7 +1773,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_FAIR_SLICE_S` | shared | server-engine-timing |
 | `MAYA_START_TIMEOUT_S` | shared | server-engine-timing |
 | `MAYA_LATE_CLOSE` | shared | thinking-soft |
-| `MAYA_LOOP_GUARD` | shared | server-apis |
+| `MAYA_LOOP_GUARD, MAYA_LOOP_P_MAX` | shared | server-apis |
 | `MAYA_LOOP_GUARD_COLLAPSE_MAX` | shared | server-apis |
 | `MAYA_LOOP_GUARD_MEMO` | shared | server-apis |
 | `MAYA_PAR_MAX` | shared | parallel |
@@ -1827,6 +1862,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `"fast_prefill", --fast-prefill` | ds4 | fast-prefill-config |
 | `"mixed_gpus", --mixed-gpus` | ds4 | mixed-vendors |
 | `"mixed_helper_experts", "mixed_helper_cpus"` | ds4 | mixed-vendors |
+| `MAYA_DS4_RHELPER_TP` | ds4 | ds4-internals |
 | `MAYA_DS4_YOCO_TP` | ds4 | fast-prefill-config |
 | `MAYA_DS4_DSPARK_CUM` | ds4 | other-drafters |
 | `MAYA_DS4_FLY_WINDOW` | ds4 | ds4-internals |
@@ -1834,6 +1870,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_FLY_MIN_P` | ds4 | ds4-internals |
 | `MAYA_DS4_FLY_STATS` | ds4 | ds4-internals |
 | `MAYA_DS4_LOOKUP_TRUST` | ds4 | lookup-drafting |
+| `MAYA_DS4_PARALLEL_LOOKUP` | ds4 | ds4-internals |
 | `MAYA_DS4_DRAFT_COST` | ds4 | other-drafters |
 | `DS4_DSPARK_LAZY` | ds4 | other-drafters |
 | `MAYA_DS4_DRAFT_MAX` | ds4 | other-drafters |
@@ -2069,6 +2106,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_EXL3_LEND` | ds4 | ds4-internals |
 | `MAYA_DS4_AR2` | ds4 | ds4-internals |
 | `DS4_XFER_TIMEOUT_S` | ds4 | ds4-internals |
+| `DS4_STREAM_PRIO` | ds4 | ds4-internals |
 | `DS4_AR_F16` | ds4 | ds4-internals |
 | `DS4_AR_ZC_BLOCKS` | ds4 | ds4-internals |
 | `MAYA_DS4_MOE_LATE_PART` | ds4 | ds4-internals |
@@ -2455,6 +2493,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `HY4_TP_STAGE_REUSE` | hy4 | hy4-internals |
 | `HY4_MTP_FULL` | hy4 | mtp-drafting |
 | `HY4_IX_FORK, HY4_ATTN_FORK` | hy4 | hy4-internals |
+| `HY4_TP_HAND_INLINE` | hy4 | hy4-internals |
 | `HY4_NARROW` | hy4 | hy4-internals |
 | `HY4_EG_ASYNC` | hy4 | ple-table |
 | `HY4_ROW_TOP_HOST` | hy4 | hy4-internals |
@@ -2498,7 +2537,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `HY4_ENGRAM_LRU_MB` | hy4 | ple-table |
 | `HY4_EG_POPULATE` | hy4 | ple-table |
 | `HY4_DRAFT_HEAD` | hy4 | other-drafters |
-| `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_TP_HAND_INLINE, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS` | hy4 | hy4-internals |
+| `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS` | hy4 | hy4-internals |
 | `HY4_ROUTER_SORT` | hy4 | hy4-internals |
 | `HY4_PROF` | hy4 | hy4-internals |
 | `HY4_DUMP` | hy4 | hy4-internals |
@@ -2537,6 +2576,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `IK2_HEADROOM_MB` | ik2 | expert-ram-tier |
 | `IK2_HOT_POOL` | ik2 | expert-hot-cache |
 | `IK2_KEEP_EST` | ik2 | ik2-internals |
+| `IK2_CAPE_POOL` | ik2 | ik2-internals |
+| `IK2_CASE_SKIP` | ik2 | ik2-internals |
 | `IK2_OFF` | ik2 | ik2-internals |
 | `IK2_PIN_CAP_GB, IK2_PIN_CHUNK_MB, IK2_PIN_ROOM_MB` | ik2 | expert-ram-tier |
 | `IK2_LANE` | ik2 | cpu-lane |
@@ -2644,6 +2685,12 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_Q4_RES16` | shared | prefill-gemm |
 | `MAYA_Q4_POOL_SPIN_US` | shared | cpu-threads |
 
+#### NemoChonk Nano: thinking off (`MAYA_NC_THINK_OFF`)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_THINK_OFF` | shared | nc-think-off |
+
 #### NemoChonk Nano: repeatable mode (`--repeatable` / `MAYA_NC_REPEATABLE`)
 
 | Setting | Engine | Row |
@@ -2687,9 +2734,17 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `MAYA_NC_BATCH` | shared | nc-parallel-batch |
 | `MAYA_NC_BATCH_NUCLEUS` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_MERGE` | shared | nc-parallel-batch |
+| `MAYA_NC_GDP_MERGE` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_GRAPH` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_GRAPH_MAX` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_GRAPH_LOG` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_GRAPH_WIN` | shared | nc-parallel-batch |
 | `MAYA_NC_PREFILL_INTERLEAVE` | shared | nc-parallel-batch |
 | `MAYA_NC_SEQ_PREALLOC` | shared | nc-parallel-batch |
 | `MAYA_NC_PAR_DRAFT_MAX` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_DRAFT` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_DRAFT_STATS` | shared | nc-parallel-batch |
 
 #### NemoChonk Nano: index pool, index owner per conversation, load-time buffers (with `MAYA_NC_TP_IDX0=1`)
 
@@ -2734,6 +2789,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_PREFIX_WAIT` | shared | nc-prefix-share |
 | `MAYA_NC_BF16_TC_ROWS` | shared | nc-small-step-kernels |
 | `MAYA_NC_MOE_FAST` | shared | nc-small-step-kernels |
+| `MAYA_NC_Q8_FLOAT` | shared | nc-q8-float |
+| `MAYA_NC_IQ_DENSE_TC` | shared | nc-iq-dense-tc |
 
 #### NemoChonk Nano: a short output head for the drafts (`MAYA_NC_MTP_DRAFT_VOCAB`)
 
@@ -2743,6 +2800,34 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_MTP_DRAFT_VOCAB_FILE` | shared | nc-mtp-draft-vocab |
 | `MAYA_NC_MTP_DRAFT_VOCAB_DYN` | shared | nc-mtp-draft-vocab |
 | `MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED` | shared | nc-mtp-draft-vocab |
+
+#### NemoChonk Nano: other programs' VRAM inside the reserve (`MAYA_NC_RESERVE_COVERS_EXTERNAL`, opt-in)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_RESERVE_COVERS_EXTERNAL` | shared | nc-reserve-external |
+| `MAYA_NC_EXTERNAL_MIB_PER_GPU` | shared | nc-reserve-external |
+
+#### NemoChonk Nano: fused index scoring and the index stripe (`MAYA_NC_IDX_FAST`, `MAYA_NC_IDX_STRIPE`, opt-in)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_IDX_FAST` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_FAST_ROWS` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_FAST_TPC` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_STRIPE` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_STRIPE_AT` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_STRIPE_XROWS` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_POOL_FOCUS` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_POOL_FOCUS_GPU` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_TIMING` | shared | nc-idx-fast |
+| `MAYA_NC_IDX_SEL_DUMP` | shared | nc-idx-fast |
+
+#### NemoChonk Nano: the prompt lookup through JSON escaping (`MAYA_NC_LOOKUP_JSON`)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_LOOKUP_JSON` | shared | lookup-drafting |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 
