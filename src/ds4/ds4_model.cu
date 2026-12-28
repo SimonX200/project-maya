@@ -2299,6 +2299,8 @@ struct Model::Impl {
     std::vector<GroupDriver*> ccd_drv;                       // ... the same drivers, for run_groups
     std::vector<int> ccd_sticky;                             // (MAYA_DS4_LANE_CCD_STICKY=1) expert -> group
     bool ccd_sticky_built = false;
+    int ccd_min_ne_ = 0;                                     // (MAYA_DS4_LANE_CCD_MIN) a call's entries below which the stock pools carry it
+    std::atomic<bool> ccd_busy_{false};                      // (a CCD call runs: the stock pools' idle hook stays quiet)
     std::mutex ccd_call_mu_;                                 // serializes CCD lane calls over the shared drivers
     // the CPU lane's experts read in place from the model's files (one part, the files' layout; the page cache keeps
     // what fits) instead of copied into RAM, and how much of them the load reads ahead (the most-routed first)
@@ -14976,7 +14978,7 @@ struct Model::Impl {
         for (int i = 0; i < nw && i < (int) v.size(); ++i) out.push_back(v[i]);
         return out;
     }
-    std::vector<std::unique_ptr<Pool>> pools_for(const LaneCfg& c, bool ccd_active = false) const {
+    std::vector<std::unique_ptr<Pool>> pools_for(const LaneCfg& c) const {
         std::vector<std::unique_ptr<Pool>> out;
         const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
         // cores of the first part left free beside the service thread's, for the thread that launches the decode's
@@ -15023,10 +15025,10 @@ struct Model::Impl {
                 v.resize(v.size() - (size_t) spare_cores);
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
-            // (C11 active: the stock pools stay for the steps reference and non-IQ fallback layers, but
-            //  sleep (spin 0, no C4 idle hook) so they do not spin beside the CCD pools on the same CPUs)
-            const int spin = ccd_active ? 0 : lane_spin_us();
-            const bool idle = !ccd_active && lane_idle_on() && nw > 0;
+            // (C11: the stock pools are the lane for the calls below the CCD threshold (lane_ccd_min_ne), so
+            //  they keep their spin and their C4 idle hook - quieted only while one CCD call runs, there)
+            const int spin = lane_spin_us();
+            const bool idle = lane_idle_on() && nw > 0;
             out.push_back(std::make_unique<Pool>(nw, v, spin,
                                                  idle ? std::function<bool()>([this] { return lane_idle_work(); })
                                                       : std::function<bool()>()));
@@ -15042,11 +15044,7 @@ struct Model::Impl {
             for (size_t i = 0; i < cfgs.size(); ++i)
                 if (cfgs[i].name == v) pick = i;
         lane_name = cfgs[pick].name;
-        const bool ccd_gate = lane_ccd_enabled(ds4_env("DS4_LANE_CCD"));
-        const std::vector<int> ccd_used = ccd_gate ? lane_used_cpus(cfgs[pick]) : std::vector<int>();
-        const std::vector<std::vector<int>> ccd_grp = ccd_gate ? lane_ccd_groups(ccd_used) : std::vector<std::vector<int>>();
-        const bool ccd_will = ccd_gate && NH == 1 && cfgs[pick].cpus.size() == 1 && lane_ccd_groups_usable(ccd_grp);
-        pools = pools_for(cfgs[pick], ccd_will);
+        pools = pools_for(cfgs[pick]);
         bool spin_bad = false;
         const int spin = lane_spin_us(&spin_bad);
         if (spin_bad)
@@ -15110,17 +15108,22 @@ struct Model::Impl {
         }
         for (size_t g = 0; g < ccd_groups.size(); ++g) {
             // (the group's driver CPU - its first - left to the driver: group 0's is the service
-            //  thread's CPU (used[0]), groups 1..G-1's a GroupDriver's)
+            //  thread's CPU (used[0]), groups 1..G-1's a GroupDriver's).  Spin 0: the stock pools hold
+            //  these same CPUs between the CCD calls (a call below the threshold runs there), so a CCD
+            //  worker that spun after its batch would take a core from them - the CCD path wakes its
+            //  workers instead (one wake a call, and a call of at least one entry a group is long)
             std::vector<int> workers(ccd_groups[g].begin() + 1, ccd_groups[g].end());
-            ccd_pools.push_back(std::make_unique<Pool>((int) workers.size(), workers, lane_spin_us()));
+            ccd_pools.push_back(std::make_unique<Pool>((int) workers.size(), workers, 0));
         }
         for (size_t g = 1; g < ccd_groups.size(); ++g) {
             ccd_drivers.push_back(std::make_unique<GroupDriver>(ccd_groups[g][0]));
             ccd_drv.push_back(ccd_drivers.back().get());
         }
-        std::fprintf(stderr, "ds4: CPU lane: CCD-affine experts (DS4_LANE_CCD=%s): %zu L3 groups over %zu CPUs, sticky %s\n",
+        ccd_min_ne_ = lane_ccd_min_ne(ds4_env("DS4_LANE_CCD_MIN"), (int) ccd_groups.size());
+        std::fprintf(stderr, "ds4: CPU lane: CCD-affine experts (DS4_LANE_CCD=%s): %zu L3 groups over %zu CPUs, sticky %s, "
+                             "calls below %d expert(s) stay on the pools over all of them (DS4_LANE_CCD_MIN)\n",
                      ds4_env("DS4_LANE_CCD"), ccd_groups.size(), used.size(),
-                     lane_ccd_sticky_enabled(ds4_env("DS4_LANE_CCD_STICKY")) ? "on" : "off");
+                     lane_ccd_sticky_enabled(ds4_env("DS4_LANE_CCD_STICKY")) ? "on" : "off", ccd_min_ne_);
     }
     // the CCD lane is on: the gate took at load (make_ccd_pools built the groups' pools and drivers),
     // NH == 1, and every group has its pool
@@ -15156,7 +15159,6 @@ struct Model::Impl {
     static constexpr double kLaneGain = 0.05;
     void tune_lane() {
         if (std::getenv("MAYA_DS4_CPU_LANE") != nullptr || pools.empty()) return;
-        if (ccd_lane_on()) return;   // (C11: the groups are fixed by L3, stock candidate swaps do not touch them)
         std::vector<LaneCfg> cfgs = lane_cfgs();
         cfgs.erase(std::remove_if(cfgs.begin(), cfgs.end(), [](const LaneCfg& c) { return !c.measured; }), cfgs.end());
         if (cfgs.size() < 2) return;   // (one way on this host: nothing to measure)
@@ -15349,9 +15351,7 @@ struct Model::Impl {
             static const int sc[] = {512, 2048, 20000};
             double sbest[3] = {1e30, 1e30, 1e30};
             auto set_spin = [&](int us) {
-                if (!ccd_lane_on())
-                    for (auto& p : pools) p->set_spin_us(us);
-                for (auto& p : ccd_pools) p->set_spin_us(us);
+                for (auto& p : pools) p->set_spin_us(us);   // (the CCD pools stay sleepy: they share these CPUs)
             };
             std::thread th([&] {
                 if (svc >= 0) pin_self(svc);
@@ -17246,10 +17246,13 @@ struct Model::Impl {
     }
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);
-        // C11 (MAYA_DS4_LANE_CCD=1): whole experts on their CCD group (NH == 1 only); every other
-        // shape - NH > 1, the MX / both / EXL3 / parity paths, the gate off - keeps the path below
-        if (ccd_lane_on()) return cpu_experts_iq_ccd(l, x, ents, ldx, ord);
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
+        // C11 (MAYA_DS4_LANE_CCD=1): whole experts on their CCD group (NH == 1 only), and only from
+        // ccd_min_ne_ entries a call up - below that whole groups would sit idle (a group is one L3
+        // domain's CPUs, not the lane's) and the call runs on the pools below, as it does with the gate
+        // off.  Every other shape - NH > 1, the MX / both / EXL3 / parity paths, the gate off - keeps
+        // this path too.
+        if (ccd_lane_on() && ne >= ccd_min_ne_) return cpu_experts_iq_ccd(l, x, ents, ldx, ord);
         const int RB = lane_rows(FFh, ne, 8, 4, 96), RD = lane_rows(Eh, ne, 8, 8, 96);   // rows a job: gate / up, down
         const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
         gg::IqCpu fm;
@@ -17470,6 +17473,24 @@ struct Model::Impl {
         }
     }
 
+    // C11: the stock pools share the CCD groups' CPUs, so they are quiet while one CCD call runs - no
+    // spin, no C4 idle prefetch (the dedicated prefetch thread drains the queue meanwhile) - and back to
+    // both when it ends, thrown or not.  Idle workers stop within a few hundred spins of the store.
+    struct CcdQuiet {
+        Impl* s;
+        std::vector<int> spin;
+        explicit CcdQuiet(Impl* s) : s(s) {
+            s->ccd_busy_.store(true, std::memory_order_release);
+            spin.reserve(s->pools.size());
+            for (auto& p : s->pools) spin.push_back(p->spin_us());
+            for (auto& p : s->pools) p->set_spin_us(0);
+        }
+        ~CcdQuiet() {
+            for (size_t i = 0; i < s->pools.size() && i < spin.size(); ++i) s->pools[i]->set_spin_us(spin[i]);
+            s->ccd_busy_.store(false, std::memory_order_release);
+        }
+    };
+
     // C11 (MAYA_DS4_LANE_CCD=1, PLAN-ds4-gpu-cpu-lane.md): the layer's IQ experts with whole entries
     // on their CCD group - the lane's CPUs grouped by their L3 (sysfs index3/shared_cpu_list), one
     // pool per group pinned to its CPUs beside its driver, an expert's rows staying in one CCD's L3
@@ -17485,6 +17506,7 @@ struct Model::Impl {
     void cpu_experts_iq_ccd(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx,
                             const int* ord) {
         std::lock_guard<std::mutex> ccd_lk(ccd_call_mu_);   // (shared drivers/pools, one CCD call at a time)
+        const CcdQuiet quiet(this);   // (the stock pools sleep for this call's length - they share its CPUs)
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
         gg::IqCpu fm;
         std::string ferr;
@@ -19730,6 +19752,9 @@ struct Model::Impl {
     // one range for an idle worker (thread-safe: the queue under pf_mu); false when the queue is empty or quitting
     bool lane_idle_work() const {
         if (!lane_idle_on() || quit.load(std::memory_order_relaxed)) return false;
+        // (C11: while one CCD call runs, its groups hold these CPUs - the stock workers sleep then, and the
+        //  dedicated prefetch thread drains the queue (it runs whenever the CCD lane can take a call))
+        if (ccd_busy_.load(std::memory_order_acquire)) return false;
         std::pair<const void*, size_t> r;
         {
             std::lock_guard<std::mutex> lk(pf_mu);

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -76,6 +77,24 @@ inline bool lane_ccd_groups_usable(const std::vector<std::vector<int>>& groups) 
     for (const auto& g : groups)
         if (g.size() < 2) return false;
     return true;
+}
+
+/// The smallest lane call (in entries) the CCD path takes.  A group's pool is that L3 domain's CPUs
+/// only - 6 of a 48-CPU lane's - so a call of fewer entries than groups leaves the other groups idle
+/// and computes on ne x (group - 1) threads instead of every lane CPU: decode hands the lane one or
+/// two experts a layer, and there the CCD division is a several-fold loss (measured on l28, EPYC
+/// 7Y43: lane_ms 3.9 -> 46).  Below the threshold the call runs on the stock pools over all the lane's
+/// CPUs, as it does with the gate off - the same rows a job, the same bits.
+/// MAYA_DS4_LANE_CCD_MIN=N overrides: `0` takes every call (C11's first behaviour), any other number is
+/// that many entries; unset or not a whole number: one entry a group.  Fewer than two groups: 0 (no CCD lane).
+inline int lane_ccd_min_ne(const char* env_val, int groups) {
+    if (groups < 2) return 0;
+    if (env_val != nullptr && *env_val != '\0') {
+        char* end = nullptr;
+        const long v = std::strtol(env_val, &end, 10);
+        if (end != env_val && *end == '\0') return v < 0 ? 0 : (int) v;
+    }
+    return groups;
 }
 
 /// Whole-entry assignment (C11): `ne` entries over `G` groups as contiguous balanced slices - the

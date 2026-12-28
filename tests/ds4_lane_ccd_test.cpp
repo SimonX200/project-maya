@@ -14,6 +14,7 @@ using maya::ds4::lane_ccd_enabled;
 using maya::ds4::lane_ccd_group_by;
 using maya::ds4::lane_ccd_groups_usable;
 using maya::ds4::lane_ccd_make_jobs;
+using maya::ds4::lane_ccd_min_ne;
 using maya::ds4::lane_ccd_slices;
 using maya::ds4::lane_ccd_sticky_enabled;
 using maya::ds4::lane_ccd_sticky_map;
@@ -65,6 +66,21 @@ int main() {
     CHECK(!lane_ccd_sticky_enabled("0"));
     CHECK(!lane_ccd_sticky_enabled("yes"));
     CHECK(lane_ccd_sticky_enabled("1"));
+
+    // 1b. The small-call threshold (C11's fallback): unset means one entry a group; "0" takes every
+    //     call; any other whole number is that many entries; below two groups there is no CCD lane.
+    CHECK(lane_ccd_min_ne(nullptr, 8) == 8);
+    CHECK(lane_ccd_min_ne("", 8) == 8);
+    CHECK(lane_ccd_min_ne("0", 8) == 0);
+    CHECK(lane_ccd_min_ne("1", 8) == 1);
+    CHECK(lane_ccd_min_ne("3", 8) == 3);
+    CHECK(lane_ccd_min_ne("64", 8) == 64);
+    CHECK(lane_ccd_min_ne("-2", 8) == 0);   // (negative reads as every call)
+    CHECK(lane_ccd_min_ne("abc", 8) == 8);  // (not a number: the default)
+    CHECK(lane_ccd_min_ne("3x", 8) == 8);   // (trailing junk: not a whole number)
+    CHECK(lane_ccd_min_ne(" ", 8) == 8);
+    CHECK(lane_ccd_min_ne("1", 1) == 0);   // (no CCD lane below two groups)
+    CHECK(lane_ccd_min_ne("1", 0) == 0);
 
     // 2. Synthetic grouping: by L3 domain, groups ordered by their first CPU; an empty domain (sysfs
     //    did not say) yields no groups - the CCD lane stays off.
