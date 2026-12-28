@@ -124,6 +124,7 @@ struct EgBatch {
     int64_t t0 = 0;                                                     // submitted (now_ns())
     std::atomic<int64_t> t1{0};                                         // the last read done
     bool live = false;                                                  // submitted and not yet finished
+    bool direct_rows = false;                                           // small batch: rows read unbuffered (O_DIRECT)
     int64_t lookups = 0;                                                // logical lookups before sorted dedup
     int io_reads = 0;                                                   // canonical read attempts submitted (after dedup)
     void clear() {
@@ -133,6 +134,7 @@ struct EgBatch {
         left.store(0);
         post.store(0);
         live = false;
+        direct_rows = false;
         lookups = 0;
         io_reads = 0;
     }
@@ -242,11 +244,59 @@ public:
 #endif
     }
     void require_ram() { ram_only_ = true; }
-    /// direct[i]: file i read unbuffered (Windows, a file nothing maps: os::open_unbuffered), else buffered
+    /// The readers' CPUs: MAYA_DS4_ENGRAM_CPUS (alias DS4_ENGRAM_CPUS), a comma-separated list of logical CPU
+    /// numbers used in order and wrapped around when there are more readers than CPUs.  Unset, empty or "off":
+    /// unpinned, as before; words that are not numbers are skipped, and a list left empty that way pins nothing.
+    /// Why: the CPU lane pins its workers one a physical core, so by default these readers share that core with a
+    /// lane worker - its miss-address buffers, its L1 and L2 and its DTLB - while every Engram row is a handful of
+    /// lines at a hashed offset.  Only the schedule changes: the bytes read, their order and the row cache stay the
+    /// same, so the answers are bit for bit the same.
+    static std::vector<int> env_cpus(const char** name = nullptr) {
+        const char* v = std::getenv("MAYA_DS4_ENGRAM_CPUS");
+        if (name != nullptr) *name = "MAYA_DS4_ENGRAM_CPUS";
+        if (v == nullptr) {
+            v = std::getenv("DS4_ENGRAM_CPUS");
+            if (name != nullptr) *name = "DS4_ENGRAM_CPUS";
+        }
+        std::vector<int> out;
+        if (v == nullptr) return out;
+        for (const char* p = v; *p != '\0';) {
+            char* end = nullptr;
+            const long cpu = std::strtol(p, &end, 10);
+            if (end != p && cpu >= 0 && cpu < (1L << 20)) out.push_back((int) cpu);
+            while (*end != '\0' && *end != ',') ++end;
+            p = *end == ',' ? end + 1 : end;
+        }
+        return out;
+    }
+    /// direct[i]: file i read unbuffered (a file nothing maps: Windows FILE_FLAG_NO_BUFFERING,
+    /// Linux O_DIRECT - no page cache, the disk straight into an aligned staging buffer), else buffered
+    static os::fd_t open_direct_file(const std::string& path) {
+#if defined(_WIN32)
+        return os::open_unbuffered(path);
+#else
+        return os::open_direct(path);
+#endif
+    }
+    static bool pread_direct_file(os::fd_t f, void* dst, uint64_t n, uint64_t off) {
+#if defined(_WIN32)
+        return os::pread_unbuffered(f, dst, n, off);
+#else
+        return os::pread_direct(f, dst, n, off);
+#endif
+    }
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
+        const char* env_name = nullptr;
+        const std::vector<int> cpus = env_cpus(&env_name);
         paths_ = paths;
         direct_ = std::move(direct);
-        for (int i = 0; i < threads; ++i) th_.emplace_back([this] { loop(); });
+        for (int i = 0; i < threads; ++i) {
+            th_.emplace_back([this] { loop(); });
+            if (!cpus.empty()) os::pin_thread(th_.back(), cpus[(size_t) i % cpus.size()]);
+        }
+        if (!cpus.empty())
+            std::fprintf(stderr, "ds4 Engram: %d reader%s pinned to %d CPU%s (%s)\n", threads,
+                         threads == 1 ? "" : "s", (int) cpus.size(), cpus.size() == 1 ? "" : "s", env_name);
     }
     void stop() {
         {
@@ -271,6 +321,13 @@ public:
         b.live = true;
         b.left.store((int) b.reads.size(), std::memory_order_release);
         const int n = (int) b.reads.size();
+        // A row is ~210 B at a hashed offset: an unbuffered read fetches its whole 4 KiB page (up to 8 KiB across a
+        // page boundary).  For a token's handful of rows that cost is small and keeps them out of the page cache; for a
+        // prompt chunk's thousands of rows it would multiply the bytes read, so those go through the page cache.
+        bool any_direct = false;
+        for (char c : direct_) any_direct = any_direct || c != 0;
+        static constexpr size_t kDirectMaxRows = 256;
+        b.direct_rows = any_direct && b.reads.size() <= kDirectMaxRows;
         if (n == 0) return;
         // a token's rows one job each; a prompt chunk's in runs (fewer trips through the queue's lock)
         const int step = std::max(1, std::min(32, n / (int) (th_.size() * 4)));
@@ -297,6 +354,7 @@ public:
             submit(b);
             return;
         }
+        b.direct_rows = false;
         for (const EgRead& r : b.reads) {
             if (r.mx8 || r.n2 != 0 || r.off > UINT64_MAX - r.n || r.off + r.n > UINT64_MAX - (align - 1)) {
                 submit(b);
@@ -494,7 +552,8 @@ private:
                 read_zone(fds, ufds, buf, b, job);
                 done = (int) job.rows.size();
             } else {
-                for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                for (int i = job.i0; i < job.i1; ++i)
+                    b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf, b.direct_rows) ? 1 : 0;
                 done = job.i1 - job.i0;
             }
             const int64_t t = now_ns();
@@ -509,7 +568,7 @@ private:
         for (os::fd_t f : ufds) os::close_fd(f);
     }
     bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al, const EgRead& r,
-              std::vector<uint8_t>& buf) {
+              std::vector<uint8_t>& buf, bool direct_rows) {
         if (ram_only_) {
             if (!r.mx8) {
                 return copy_ram(r.file, r.off, r.n, r.dst) &&
@@ -522,28 +581,6 @@ private:
                 std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 33 + 1, 32);
             }
             return true;
-        }
-        if (r.mx8 && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
-            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
-            os::fd_t& u = ufds[(size_t) r.file];
-            if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
-            if (u != os::kBadFd && os::pread_unbuffered(u, al, r.n, r.off)) {
-                const uint8_t* src = al + r.off % os::kDirectAlign;
-                static const bool check = std::getenv("DS4_EG_CHECK") != nullptr;   // (each row read buffered too)
-                if (check) {
-                    std::vector<uint8_t> ref(r.n);
-                    os::fd_t& f2 = fds[(size_t) r.file];
-                    if (f2 == os::kBadFd) f2 = os::open_ro(paths_[(size_t) r.file]);
-                    const bool ok = f2 != os::kBadFd && os::pread_full(f2, ref.data(), r.n, r.off);
-                    if (!ok || std::memcmp(ref.data(), src, r.n) != 0) ++check_bad_;
-                    ++check_n_;
-                }
-                for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
-                    r.scales[k] = src[(size_t) k * 33];
-                    std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
-                }
-                return true;
-            }   // (else buffered, below)
         }
         auto fd = [&](int file) {
             if (file < 0 || file >= (int) fds.size()) return os::kBadFd;
@@ -564,6 +601,39 @@ private:
             }
             return fds[(size_t) file];
         };
+        if (r.mx8 && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
+            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
+            os::fd_t& u = ufds[(size_t) r.file];
+            if (u == os::kBadFd) u = open_direct_file(paths_[(size_t) r.file]);
+            if (u != os::kBadFd && pread_direct_file(u, al, r.n, r.off)) {
+                const uint8_t* src = al + r.off % os::kDirectAlign;
+                static const bool check = std::getenv("DS4_EG_CHECK") != nullptr;   // (each row read buffered too)
+                if (check) {
+                    std::vector<uint8_t> ref(r.n);
+                    os::fd_t& f2 = fds[(size_t) r.file];
+                    if (f2 == os::kBadFd) f2 = os::open_ro(paths_[(size_t) r.file]);
+                    const bool ok = f2 != os::kBadFd && os::pread_full(f2, ref.data(), r.n, r.off);
+                    if (!ok || std::memcmp(ref.data(), src, r.n) != 0) ++check_bad_;
+                    ++check_n_;
+                }
+                for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
+                    r.scales[k] = src[(size_t) k * 33];
+                    std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
+                }
+                return true;
+            }   // (else buffered, below)
+        }
+        if (!r.mx8 && direct_rows && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
+            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
+            os::fd_t& u = ufds[(size_t) r.file];
+            if (u == os::kBadFd) u = open_direct_file(paths_[(size_t) r.file]);
+            if (u != os::kBadFd && pread_direct_file(u, al, r.n, r.off)) {
+                std::memcpy(r.dst, al + r.off % os::kDirectAlign, (size_t) r.n);
+                if (r.n2 == 0) return true;
+                const os::fd_t f2 = fd(r.file2);
+                return f2 != os::kBadFd && os::pread_full(f2, r.scales, r.n2, r.off2);
+            }   // (else buffered, below)
+        }
         const os::fd_t f = fd(r.file);
         if (f == os::kBadFd) return false;
         if (!r.mx8) {
@@ -609,8 +679,9 @@ public:
         }
         if (direct) {
             os::fd_t& u = ufds[(size_t) file];
-            if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) file]);
+            if (u == os::kBadFd) u = open_direct_file(paths_[(size_t) file]);
             if (u != os::kBadFd) {
+#if defined(_WIN32)
                 buf.resize((size_t) job.n + os::kDirectAlign);
                 uint8_t* dst = buf.data() + (os::kDirectAlign - (uintptr_t) buf.data() % os::kDirectAlign) % os::kDirectAlign;
                 ok = os::pread_unbuffered_aligned(u, dst, job.need, job.off, 512);
@@ -621,6 +692,19 @@ public:
                         b.ok[(size_t) i] = 1;
                     }
                 }
+#else
+                buf.resize(os::direct_span(job.off, job.need) + os::kDirectAlign);
+                uint8_t* dst = buf.data() + (os::kDirectAlign - (uintptr_t) buf.data() % os::kDirectAlign) % os::kDirectAlign;
+                ok = os::pread_direct(u, dst, job.need, job.off);
+                if (ok) {
+                    const uint64_t lead = job.off % os::kDirectAlign;
+                    for (int i : job.rows) {
+                        const EgRead& r = b.reads[(size_t) i];
+                        std::memcpy(r.dst, dst + lead + (r.off - job.off), r.n);
+                        b.ok[(size_t) i] = 1;
+                    }
+                }
+#endif
             }
         }
         if (!ok) {

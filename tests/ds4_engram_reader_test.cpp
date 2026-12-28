@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <unistd.h>
@@ -95,6 +96,46 @@ int main() {
         auto none = std::make_unique<EgBatch>();   // (an empty batch: done at once, either queue)
         rd.submit(*none, true);
         rd.wait(*none);
+        rd.stop();
+    }
+    // C16: the readers' CPUs from the environment: a comma list in order, words skipped, the alias, off/unset empty
+    {
+        unsetenv("MAYA_DS4_ENGRAM_CPUS");
+        unsetenv("DS4_ENGRAM_CPUS");
+        const char* env_name = nullptr;
+        assert(EgReader::env_cpus(&env_name).empty());
+        setenv("MAYA_DS4_ENGRAM_CPUS", "3, 5, xx, 7", 1);
+        const std::vector<int> got = EgReader::env_cpus(&env_name);
+        assert((got == std::vector<int>{3, 5, 7}));
+        assert(env_name != nullptr && std::strcmp(env_name, "MAYA_DS4_ENGRAM_CPUS") == 0);
+        setenv("MAYA_DS4_ENGRAM_CPUS", "off", 1);
+        assert(EgReader::env_cpus().empty());
+        unsetenv("MAYA_DS4_ENGRAM_CPUS");
+        setenv("DS4_ENGRAM_CPUS", "1,2", 1);
+        const std::vector<int> alias = EgReader::env_cpus(&env_name);
+        assert((alias == std::vector<int>{1, 2}));
+        assert(env_name != nullptr && std::strcmp(env_name, "DS4_ENGRAM_CPUS") == 0);
+        unsetenv("DS4_ENGRAM_CPUS");
+    }
+    // C17: direct (unbuffered) rows on small batches and buffered on a prompt-sized one: the same bytes either way
+    // (a file system refusing O_DIRECT falls back buffered inside the reader, so this holds everywhere)
+    {
+        EgReader rd;
+        rd.start({name}, 2, {1});
+        auto small = std::make_unique<EgBatch>();
+        std::vector<uint8_t> small_dst;
+        fill(*small, small_dst, 64, 555);
+        rd.submit(*small);
+        rd.wait(*small);
+        assert(small->direct_rows);
+        assert(same(*small));
+        auto large = std::make_unique<EgBatch>();
+        std::vector<uint8_t> large_dst;
+        fill(*large, large_dst, 300, 777);
+        rd.submit(*large);
+        rd.wait(*large);
+        assert(!large->direct_rows);
+        assert(same(*large));
         rd.stop();
     }
     std::remove(name);
