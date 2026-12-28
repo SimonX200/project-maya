@@ -1,10 +1,13 @@
-// src/ds4/ds4_lane_wave.hpp - wave-balanced row-block sizing for small GGUF CPU-lane calls (MAYA_DS4_LANE_WAVE=1).
+// src/ds4/ds4_lane_wave.hpp - wave-balanced row-block sizing for small GGUF CPU-lane calls (MAYA_DS4_LANE_WAVE=1),
+// and the call shape the start-up grain calibration (C7) measures it on.
 //
 // Shared by src/ds4/ds4_model.cu and tests/ds4_lane_wave_test.cpp (CPU-only, no GPU headers).
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace maya::ds4 {
 
@@ -63,6 +66,33 @@ inline int lane_row_block(int rows_per_node, int ne, int pool_threads, long jobs
         return lane_wave_rows(rows_per_node, ne, pool_threads, wave_unit, wave_max_r);
     }
     return kLaneWaveDefaultRows;
+}
+
+/// C7 (the start-up grain calibration, ds4_model.cu's tune_lane_kernels): the entries - whole experts - one
+/// CPU-lane call carries when the expert profile cannot say.  DeepSeek-V4.1-Flash's decode measures ~2.4
+/// (the live service's STAT `lane_ne` 2.38-2.52 over the 2026-12-28 A/B/A window, ~13 calls a token, one
+/// row an entry), so 2.
+inline constexpr int kLaneCalEntriesDefault = 2;
+
+/// C7: the entries one lane call carries - the call shape the row-block grain is measured on.  A decode
+/// token routes `k_exp` of a layer's experts and the expert profile counts those picks, so the lane's
+/// share of the layer's picks times `k_exp` is the entries one of its calls brings (a T = 1 decode call:
+/// one row an entry, so the call's rows are its entries too).  `counts` holds `slot.size()` entries (the
+/// layer's profile row), `slot[e] < 0` marks the layer's CPU-lane experts.  `counts` null, the layer's
+/// counts all zero, or `k_exp` not positive: `fallback`.  Rounded to the nearest, at least 1, at most
+/// `k_exp`; the caller measures the calls of that size and the next.
+inline int lane_cal_entries(const uint32_t* counts, const std::vector<int>& slot, int k_exp,
+                            int fallback = kLaneCalEntriesDefault) {
+    if (counts == nullptr || slot.empty() || k_exp <= 0) return fallback;
+    long long all = 0, lane = 0;
+    for (size_t e = 0; e < slot.size(); ++e) {
+        all += (long long) counts[e];
+        if (slot[e] < 0) lane += (long long) counts[e];
+    }
+    if (all <= 0) return fallback;
+    const long long est = ((long long) k_exp * lane + all / 2) / all;
+    if (est < 1) return 1;
+    return est > k_exp ? k_exp : (int) est;
 }
 
 }   // namespace maya::ds4

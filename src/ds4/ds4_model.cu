@@ -15244,7 +15244,9 @@ struct Model::Impl {
 
     // C7 (PLAN-ds4-gpu-cpu-lane.md): start-up calibration of the CPU-lane job kernels and the idle spin on this CPU
     // instead of hand-picked config values.  MAYA_DS4_LANE_CAL (unset or 1: on, 0: off): times the actual CPU-lane
-    // call over representative small calls (1, 2, 3 and 6 experts of one token) for each row-block candidate
+    // call over the engine's real call shape - the entries one decode call carries: the expert profile's counts of
+    // the calibrated layer when it has them (lane_cal_entries), else the measured DeepSeek-V4.1-Flash decode shape
+    // (~2.4 entries a call) - the calls of that size and the next, for each row-block candidate
     // (stock 64 rows, MAYA_DS4_LANE_JOBS = 2 / 4 / 8 jobs per thread, with and without MAYA_DS4_LANE_WAVE=1), picks
     // the fastest when it beats stock by more than 2%, and times the wake latency of a call after a 5 ms idle gap for
     // spin candidates 512 / 2048 / 20000 us (choosing the faster one; a tie keeps the shorter spin, which leaves the
@@ -15269,9 +15271,27 @@ struct Model::Impl {
         std::vector<int> ex;
         for (int e = 0; e < l.n_exp && ex.size() < 24; ++e)
             if (l.slot[(size_t) e] < 0) ex.push_back(e);
+        // C7 (the grain measured on the engine's real call shape): the entries one decode call carries - the
+        // expert profile's counts of this layer when it has them (lane_cal_entries: the lane's share of the
+        // layer's picks times k_exp), else the measured DeepSeek-V4.1-Flash decode shape (~2.4 entries a
+        // call: the live service's STAT lane_ne 2.38-2.52 over the 2026-12-28 A/B/A window, ~13 calls a
+        // token, one row an entry).  The sets are the calls of that size and the next - the live decode's
+        // calls are neither the 6 nor the 1 the pre-C7 sets measured, and on that shape the calibrated
+        // JOBS=4 ran ~1.6x the jobs a real call's rows need (451 against 278 at 2.4 entries, 49 threads):
+        // the live A/B/A put JOBS=1 WAVE=0 3-5% ahead of it (decode median 84.15 / 83.50 / 82.55 against
+        // 79.55 tok/s, lane_ms unchanged - the gain out of the burst's dispatch, not the kernel).  A set
+        // never repeats an expert (a real call's entries are distinct): a size beyond the layer's lane
+        // experts is the most it has.
+        const bool prof_on = !prof_load.empty() &&
+                             std::any_of(prof_load.begin() + (size_t) il * g.n_exp,
+                                         prof_load.begin() + (size_t) (il + 1) * g.n_exp,
+                                         [](uint32_t c) { return c != 0; });
+        const int ne_cal = std::min(lane_cal_entries(prof_on ? prof_load.data() + (size_t) il * g.n_exp : nullptr,
+                                                     l.slot, l.k_exp),
+                                    (int) ex.size());
         std::vector<std::vector<Ent>> sets;
         size_t cursor = 0;
-        for (int per : {1, 2, 3, 6}) {
+        for (int per : {ne_cal, std::min(ne_cal + 1, (int) ex.size())}) {
             std::vector<Ent> set;
             for (int i = 0; i < per && !ex.empty(); ++i) {
                 Ent en;
@@ -15344,8 +15364,10 @@ struct Model::Impl {
                 std::snprintf(b, sizeof b, "%s%s %.2f ms", i ? ", " : "", jc[i].name, jbest[i]);
                 rep += b;
             }
-            std::fprintf(stderr, "ds4: CPU lane jobs: %s, row blocks measured (%d experts of 1 token a call, %zu sets): %s\n",
-                         jc[pick].name, 1, sets.size(), rep.c_str());
+            std::fprintf(stderr, "ds4: CPU lane jobs: %s, row blocks measured (%zu-%zu experts of 1 token a call, %s): %s\n",
+                         jc[pick].name, sets.front().size(), sets.back().size(),
+                         prof_on ? "shape from the expert profile" : "shape the live decode measured, ~2.4 a call",
+                         rep.c_str());
         }
         if (!env_spin) {
             static const int sc[] = {512, 2048, 20000};

@@ -1,12 +1,15 @@
-// tests/ds4_lane_wave_test.cpp - CPU-only checks for MAYA_DS4_LANE_WAVE small-ne row-block wave balancing.
+// tests/ds4_lane_wave_test.cpp - CPU-only checks for MAYA_DS4_LANE_WAVE small-ne row-block wave balancing and
+// for the C7 start-up grain calibration's call shape (lane_cal_entries).
 #include "../src/ds4/ds4_lane_wave.hpp"
 
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
+using maya::ds4::kLaneCalEntriesDefault;
 using maya::ds4::kLaneWaveDefaultRows;
 using maya::ds4::kLaneWaveMaxNe;
+using maya::ds4::lane_cal_entries;
 using maya::ds4::lane_row_block;
 using maya::ds4::lane_wave_enabled;
 using maya::ds4::lane_wave_rows;
@@ -165,6 +168,40 @@ int main() {
                 CHECK(check_partition_equivalence(2304, nh, rb_mx) == 0);
             }
         }
+    }
+
+    // 8. C7 grain calibration's call shape (lane_cal_entries): the profile's lane share of the layer's
+    //    picks times k_exp, rounded; the measured-default fallback where the profile cannot say.
+    {
+        // DeepSeek-V4.1-Flash decode: 30% of a layer's 100 picks on the lane's experts, 8 a token -> 2.4 -> 2
+        std::vector<uint32_t> counts(8, 0);
+        std::vector<int> slot(8, 0);
+        counts[0] = 30;
+        slot[0] = -1;   // (one CPU-lane expert, 30 of the layer's 100 picks)
+        counts[1] = 70;
+        CHECK(lane_cal_entries(counts.data(), slot, 8) == 2);
+        CHECK(lane_cal_entries(counts.data(), slot, 8, 5) == 2);
+        // 34% -> 2.72 -> 3 (rounds up); the whole layer on the lane -> k_exp; a hair -> 1 (never 0)
+        counts[0] = 34;
+        counts[1] = 66;
+        CHECK(lane_cal_entries(counts.data(), slot, 8) == 3);
+        counts[0] = 100;
+        counts[1] = 0;
+        CHECK(lane_cal_entries(counts.data(), slot, 8) == 8);
+        counts[0] = 1;
+        counts[1] = 999999;
+        CHECK(lane_cal_entries(counts.data(), slot, 8) == 1);
+        // the fallbacks: no counts, no counts at all, no route, no experts
+        CHECK(lane_cal_entries(nullptr, slot, 8) == kLaneCalEntriesDefault);
+        CHECK(lane_cal_entries(nullptr, slot, 8, 3) == 3);
+        counts[0] = 0;
+        counts[1] = 0;
+        CHECK(lane_cal_entries(counts.data(), slot, 8) == kLaneCalEntriesDefault);
+        CHECK(lane_cal_entries(counts.data(), slot, 0) == kLaneCalEntriesDefault);
+        const std::vector<int> noslot;
+        CHECK(lane_cal_entries(counts.data(), noslot, 8) == kLaneCalEntriesDefault);
+        // the measured default itself: 2 - the live decode's ~2.4 entries a call round to it
+        CHECK(kLaneCalEntriesDefault == 2);
     }
 
     std::printf("ds4_lane_wave_test: all checks passed\n");
