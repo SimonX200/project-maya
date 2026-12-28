@@ -120,10 +120,25 @@ IQ2A_ATTR void rows2(const uint8_t* w, size_t rb, int nb, const block_q8_K* cons
         chunk2<5, NT, IX, SB>(K, qs, cu, sc, y, i, sumi);
         chunk2<6, NT, IX, SB>(K, qs, cu, sc, y, i, sumi);
         chunk2<7, NT, IX, SB>(K, qs, cu, sc, y, i, sumi);
+        // (C15, Zen 3: the block's scalar dx times each token's y.d was one scalar vmulss and a register broadcast on
+        //  FP0 - the pipe vpmaddubsw / vpmaddwd / vpsignb need.  broadcast_ss reads y.d straight from memory
+        //  (vbroadcastss ymm, m32 - the LD port, throughput 2) and mulps runs on the FP pipes; the same dx * y.d bits,
+        //  one rounding either way.  The SB=1 scale broadcasts were already from memory: sc[p] by vbroadcastss
+        //  ymm, m32.)
+        //  Measured on l28 (quiet, 3 runs, probe TABGPR IX0 MEMY vs TABGPR IX0): NT=1 -0.6 %, NT=4 -2.2 %, but NT=2
+        //  +0.2 % and NT=3 +1.2 % slower - so the swap is taken for NT=1 and NT=4 only, the old scalar mulss for the
+        //  two token counts where it measured slower.  (The token-count template picks the form per call.)
         const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
-        for (int t = 0; t < NT; ++t)
-            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
-                                      _mm256_cvtepi32_ps(_mm256_add_epi32(sumi[2 * t], sumi[2 * t + 1])), accf[t]);
+        if constexpr (NT == 1 || NT == 4) {
+            const __m256 dxv = _mm256_set1_ps(dx);
+            for (int t = 0; t < NT; ++t)
+                accf[t] = _mm256_fmadd_ps(_mm256_mul_ps(dxv, _mm256_broadcast_ss(&y[t][i].d)),
+                                          _mm256_cvtepi32_ps(_mm256_add_epi32(sumi[2 * t], sumi[2 * t + 1])), accf[t]);
+        } else {
+            for (int t = 0; t < NT; ++t)
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
+                                          _mm256_cvtepi32_ps(_mm256_add_epi32(sumi[2 * t], sumi[2 * t + 1])), accf[t]);
+        }
         if (++i == nb) {
             for (int t = 0; t < NT; ++t) {
                 out[t][r] = 0.125f * hsum_ggml(accf[t]);
