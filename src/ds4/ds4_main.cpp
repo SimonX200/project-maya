@@ -1626,7 +1626,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         //  time outside them; the two add up to ms_tok. Output only - no counter or numeric change)
         const double ms_tok = produced > 0 ? ms / (double) produced : 0.0;
         const double lane_ms = produced > 0 ? std::max(0.0, (s.cpu_ms - s_dec.cpu_ms) / (double) produced) : 0.0;
-        std::snprintf(b, sizeof b, " lane_ms=%.3f lane_idle=%.3f", lane_ms, std::max(0.0, ms_tok - lane_ms));
+        // (and the lane's call shape: `lane_calls` its calls a token, `lane_ne` the entries - whole experts - one
+        //  call carried.  The CCD lane needs several a call to fill its groups (MAYA_DS4_LANE_CCD_MIN), and this is
+        //  the number that says whether it ever gets them on this traffic)
+        const double l_calls = (double) (s.lane_calls - s_dec.lane_calls),
+                       l_ents = (double) (s.lane_entries - s_dec.lane_entries);
+        std::snprintf(b, sizeof b, " lane_ms=%.3f lane_idle=%.3f lane_calls=%.1f lane_ne=%.2f",
+                      lane_ms, std::max(0.0, ms_tok - lane_ms), produced > 0 ? l_calls / (double) produced : 0.0,
+                      l_calls > 0 ? l_ents / l_calls : 0.0);
         out += b;
         if (sx > 0) {   // (the PCIe lane: experts a token streamed to the GPU)
             std::snprintf(b, sizeof b, " pcie=%.3f", sx / fed);

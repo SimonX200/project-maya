@@ -1224,7 +1224,11 @@ done with a prompt run (50 ms, the progress line keeps its 50 ms).
 `DS4_STAT_LOG` (or `MAYA_DS4_STAT_LOG`) mirrors the engine's `STAT` lines - the Monitor's decode lines - to stderr,
 the engine's log; the server parses `STAT` from the engine's stdout, so the mirror changes nothing there. Every `STAT`
 line now also carries `lane_ms=` and `lane_idle=` per produced token: the CPU lane's call time and the rest of the
-token's time outside those calls, both clamped at 0 (`lane_ms + lane_idle` is `ms_tok=` unless `lane_ms` exceeded it).
+token's time outside those calls, both clamped at 0 (`lane_ms + lane_idle` is `ms_tok=` unless `lane_ms` exceeded it),
+and `lane_calls=` / `lane_ne=`: the lane's calls a token, and how many entries - whole experts - one of those calls
+carried. `lane_ne` is the shape the CCD lane (`MAYA_DS4_LANE_CCD`) needs: its groups only fill when a call brings one
+expert a group, and a decode step of one conversation brings one or two. The two counters are the same ones
+`DS4_CPU_STATS` prints, without that switch's per-phase timing (which forces the slower steps path).
 
 | Setting | Default | |
 | --- | --- | --- |

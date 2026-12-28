@@ -18417,6 +18417,11 @@ struct Model::Impl {
             cpu_ents += (long) ents.size();
             for (const Ent& en : ents) cpu_rows += en.n;
         }
+        // (the lane's call shape, always on: `lane_ne` is what the CCD lane's threshold turns on, and it is the one
+        //  number the earlier series had to guess at.  The same two counters DS4_CPU_STATS prints, without the
+        //  per-phase timing that forces the steps path; the service thread's `st`, like the cpu_ms beside it)
+        ++st.lane_calls;
+        st.lane_entries += (int64_t) ents.size();
         if (l.lay.fmt == fq::kFmtFITQ) return cpu_experts_fitq(l, x, ents, ldx, ord);
         if (l.packed_host) return cpu_experts_packed(l, x, ents, ldx, ord);
         if (l.lay.fmt == gg::kFmtMXFP4) return cpu_experts_mx(l, x, ents, ldx, ord);
