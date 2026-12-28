@@ -23195,6 +23195,20 @@ struct Model::Impl {
     int lane_win_class(int li) const {
         return li >= 0 && li < (int) ln_win_layer.size() ? ln_win_layer[(size_t) li] : -1;
     }
+    // C6 (PLAN-ds4-gpu-cpu-lane.md): the extended split model's shape from DS4_SPLIT_MODEL (0: unset, the old model -
+    // placement unchanged; bit 1: overlap of streamed experts' GPU compute with the copies; bit 2: tensor-parallel
+    // members, each member's slice computed / pulled in parallel and scaled 1/m).  Explicit and opt-in: the default
+    // leaves split() / split_time() untouched until an arm has been measured.
+    static pcie::Shape lane_split_shape(int members) {
+        static const int mode = [] {
+            const char* v = ds4_env("DS4_SPLIT_MODEL");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+        }();
+        pcie::Shape s;
+        s.overlap = (mode & 1) != 0;
+        s.members = (mode & 2) != 0 ? std::max(1, members) : 1;
+        return s;
+    }
     // a layer the PCIe lane can serve: a trunk layer of one GPU, a GGUF's experts, whose decode picks fit the slots
     static bool lane_layer_ok(const Layer& l) {
         return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
@@ -23503,12 +23517,13 @@ struct Model::Impl {
                     // experts or cold SSD experts, and never let a disk-streaming ab[1]=-1 verdict disable zero-copy
                     // PCIe streaming for the warm pinned picks.
                     const int max_s = std::min(D.slots, n_st);
-                    double bt = pcie::split_time(C.cost, n, cold, 0u);
+                    const pcie::Shape sh = lane_split_shape(l.nm);
+                    double bt = pcie::split_time_shape(C.cost, n, cold, 0u, sh);
                     int bs = 0;
                     if (C.cost.ok() && max_s > 0) {
                         for (int s_ = 1; s_ <= max_s; ++s_) {
                             const unsigned cm = (1u << s_) - 1u;
-                            const double tm = pcie::split_time(C.cost, n, cold, cm);
+                            const double tm = pcie::split_time_shape(C.cost, n, cold, cm, sh);
                             if (tm < bt - 1e-9 || (tm <= bt + 1e-9 && s_ < bs)) {
                                 m = cm;
                                 bt = tm;
@@ -23525,7 +23540,11 @@ struct Model::Impl {
                         if (!lt.ab_split) m = 0;
                     }
                 } else {
-                    m = pcie::split(C.cost, n, cold, D.slots);
+                    const pcie::Shape sh = lane_split_shape(l.nm);
+                    if (sh.overlap || sh.members != 1)
+                        m = (unsigned) pcie::split_ext(C.cost, n, cold, D.slots, nullptr, sh);
+                    else
+                        m = pcie::split(C.cost, n, cold, D.slots);
                     LaneAB& A = C.ab[cold != 0 ? 1 : 0];
                     if (m != 0 && (A.verdict < 0 || tok_ab_off))   // (tok_ab_off: the whole-step check's turn, or its verdict)
                         m = 0;

@@ -1,5 +1,7 @@
 #include "../src/ds4/ds4_pcie.hpp"
 
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <initializer_list>
 #include <string>
@@ -122,8 +124,57 @@ int main() {
     CHECK(!pcie::direct_allowed(true, true, false, true));
     CHECK(!pcie::direct_allowed(true, true, true, true));
 
+    // C6: the extended cost model (PLAN-ds4-gpu-cpu-lane.md).  Default shape {overlap=false, members=1} must equal
+    // the original table and decisions - placement stays unchanged until an arm sets DS4_SPLIT_MODEL.
+    {
+        const pcie::Costs k{0.0407, 0.0842, 0.5009, 0.2349, 0.0165, 4.5619};   // a row of l28's lane-times.txt
+        const pcie::Shape plain{false, 1};
+        for (int n = 1; n <= 8; ++n)
+            for (unsigned cold = 0; cold < (1u << n); ++cold)
+                for (unsigned mask = 0; mask < (1u << n); ++mask)
+                    CHECK(std::fabs(pcie::split_time_shape(k, n, cold, mask, plain) -
+                                    pcie::split_time(k, n, cold, mask)) < 1e-12);
+        for (int n = 1; n <= 6; ++n) {
+            double t_old = 0, t_new = 0;
+            const unsigned mo = pcie::split(k, n, 0u, 8, &t_old);
+            const uint64_t mn = pcie::split_ext(k, n, 0u, 8, &t_new, plain);
+            CHECK(mo == mn && std::fabs(t_old - t_new) < 1e-12);
+        }
+        CHECK(pcie::table_shape(k, 8, 6, plain) == pcie::table(k, 8, 6));
+        // overlap: g*s hides behind the copy / read window instead of trailing after both lanes
+        const pcie::Costs fast_cpu2{0.5, 0.05, 0.3, 0.1, 0.02, 5.0};
+        const pcie::Shape ov{true, 1};
+        const unsigned mask1 = 1u, mask3 = 7u;
+        const double old1 = pcie::split_time(fast_cpu2, 6, 0u, mask1);
+        CHECK(pcie::split_time_shape(fast_cpu2, 6, 0u, mask1, ov) <= old1 + 1e-12);
+        CHECK(std::fabs(pcie::split_time_shape(fast_cpu2, 6, 0u, mask1, ov) - std::fmax(0.05 + 5 * 0.5, 0.1 + 0.3)) <
+              1e-12);   // g*1=0.02 hides under tp=0.4; old = max(...)+0.02
+        CHECK(std::fabs(pcie::split_time_shape(fast_cpu2, 6, 0u, mask3, ov) - std::fmax(0.05 + 3 * 0.5, 0.1 + 3 * 0.3)) <
+              1e-12);   // g*3=0.06 < tp=1.0 here too
+        // members: a TP layer's m member GPUs compute / pull 1/m of each streamed expert in parallel
+        const pcie::Shape m2{false, 2};
+        CHECK(std::fabs(pcie::split_time_shape(fast_cpu2, 6, 0u, mask1, m2) -
+                        (std::fmax(0.05 + 5 * 0.5, 0.1 + 0.3 / 2) + 0.02 / 2)) < 1e-12);
+        // n > 8: greedy (the 8-bit table cannot hold more than 8 picks, 2^n masks too many)
+        const pcie::Costs wide{0.2, 0.01, 0.5, 0.02, 0.001, 4.0};
+        double t_g = 0;
+        const uint64_t gmask = pcie::split_ext(wide, 12, 0u, 4, &t_g, plain);
+        double bt = pcie::split_time(wide, 12, 0u, 0u);
+        for (unsigned m = 1; m < (1u << 12); ++m) {
+            int s = 0;
+            for (unsigned v = m; v != 0; v &= v - 1) ++s;
+            if (s > 4) continue;
+            bt = std::fmin(bt, pcie::split_time(wide, 12, 0u, m));
+        }
+        CHECK(std::fabs(t_g - bt) < 1e-9);
+        int sg = 0;
+        for (uint64_t v = gmask; v != 0; v &= v - 1) ++sg;
+        CHECK(sg <= 4);
+        CHECK(pcie::split_time_shape(wide, 12, 0u, (unsigned) gmask, plain) <= bt + 1e-9);
+    }
     std::puts("DS4 PCIe gates: persisted lane off, no/zero/partial pinning, force and hold cases passed; the warm-only "
               "decision where no pick can be cold (#551) passed; decode's checks keep streaming on a tie on one GPU "
               "(#697), a layer split turns a tie off (#956); the one-GPU path's warm rule (#920) passed; direct-mode "
-              "landing and zero-copy guards (#1752) passed");
+              "landing and zero-copy guards (#1752) passed; the C6 extended model (overlap, TP members, >8 picks) "
+              "passed with the default shape identical to the old table");
 }

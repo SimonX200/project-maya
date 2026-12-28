@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -67,6 +68,86 @@ inline unsigned split(const Costs& k, int n, unsigned cold, int max_s, double* t
     return best;
 }
 
+/// Extended split model (PLAN-ds4-gpu-cpu-lane.md C6): the two things the first model leaves out.
+///   overlap: the streamed experts' GPU compute (g) starts as their copies land - gate / up while the rest copies
+///            and the CPU lane compute - so g*s hides behind the stream lane's copy / read window: that window is
+///            max(tp, g*s), and the CPU lane runs beside it.  Without overlap g*s is added after both lanes finish.
+///   members: a tensor-parallel layer's m member GPUs each compute 1/m of an expert's rows in parallel and each
+///            pulls 1/m of its bytes over its own link: the per-expert stream copy and GPU compute scale by 1/m
+///            (the CPU lane's work stays the full expert's c; request overheads stay per request).  m = 1: as before.
+struct Shape {
+    bool overlap = false;
+    int members = 1;
+};
+inline double split_time_shape(const Costs& k, int n, unsigned cold, unsigned mask, const Shape& sh) {
+    double tc = 0, tp = 0;
+    int s = 0;
+    const double m = (double) std::max(1, sh.members);
+    const double p_m = k.p / m, g_m = k.g / m;
+    for (int i = 0; i < n; ++i) {
+        const bool cd = ((cold >> i) & 1u) != 0;
+        if ((mask >> i) & 1u) {
+            tp += cd ? k.disk + p_m / 3.0 : p_m;
+            ++s;
+        } else {
+            tc += k.c + (cd ? k.disk : 0.0);
+        }
+    }
+    if (s < n) tc += k.oc;
+    if (s > 0) tp += k.op;
+    if (sh.overlap) return std::fmax(tc, std::fmax(tp, g_m * s));
+    return std::fmax(tc, tp) + g_m * s;
+}
+/// The split of n picks under the extended model: enumerated for n <= 8, greedy (one pick added while it lowers the
+/// time) for n > 8, where the mask does not fit the 8-bit table and 2^n masks would be too many.  Mask as uint64_t;
+/// *t the time.  A tie keeps the fewer streamed (then the lower mask).
+inline uint64_t split_ext(const Costs& k, int n, unsigned cold, int max_s, double* t = nullptr,
+                          const Shape& sh = Shape{}) {
+    n = std::min(n, 64);
+    double bt = split_time_shape(k, n, cold, 0u, sh);
+    uint64_t best = 0;
+    int bs = 0;
+    if (k.ok() && max_s > 0) {
+        if (n <= 8) {
+            for (unsigned m = 1; m < (1u << n); ++m) {
+                int s = 0;
+                for (unsigned v = m; v != 0; v &= v - 1) ++s;
+                if (s > max_s) continue;
+                const double tm = split_time_shape(k, n, cold, m, sh);
+                if (tm < bt - 1e-9 || (tm <= bt + 1e-9 && s < bs)) {
+                    best = m;
+                    bt = tm;
+                    bs = s;
+                }
+            }
+        } else {
+            uint64_t cur = 0;
+            int s = 0;
+            for (;;) {
+                if (s >= max_s) break;
+                double cand = bt;
+                int ci = -1;
+                for (int i = 0; i < n; ++i) {
+                    if ((cur >> i) & 1ull) continue;
+                    const unsigned cm = (unsigned) (cur | (1ull << i));
+                    const double tm = split_time_shape(k, n, cold, cm, sh);
+                    if (tm < cand - 1e-9) {
+                        cand = tm;
+                        ci = i;
+                    }
+                }
+                if (ci < 0) break;
+                cur |= 1ull << ci;
+                ++s;
+                bt = cand;
+            }
+            best = cur;
+        }
+    }
+    if (t != nullptr) *t = bt;
+    return best;
+}
+
 /// How many of n warm picks the split streams, for n = 0..8 ("0 0 1 1 2 2 3 3 4": the log's table)
 inline std::string table(const Costs& k, int max_s, int n_max = 8) {
     std::string s;
@@ -74,6 +155,18 @@ inline std::string table(const Costs& k, int max_s, int n_max = 8) {
         const unsigned m = split(k, n, 0u, max_s);
         int c = 0;
         for (unsigned v = m; v != 0; v &= v - 1) ++c;
+        s += (n ? " " : "") + std::to_string(c);
+    }
+    return s;
+}
+
+/// The extended model's table for n = 0..n_max (same format as table())
+inline std::string table_shape(const Costs& k, int max_s, int n_max = 8, const Shape& sh = Shape{}) {
+    std::string s;
+    for (int n = 0; n <= n_max; ++n) {
+        const uint64_t m = split_ext(k, n, 0u, max_s, nullptr, sh);
+        int c = 0;
+        for (uint64_t v = m; v != 0; v &= v - 1) ++c;
         s += (n ? " " : "") + std::to_string(c);
     }
     return s;
