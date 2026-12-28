@@ -844,6 +844,10 @@ if(MAYA_BUILD_TESTS)
   # maya-ds4's MAYA_DS4_LANE_WAVE=1 small-ne row-block wave balancer (src/ds4/ds4_lane_wave.hpp; no GPU)
   add_executable(ds4_lane_wave_test tests/ds4_lane_wave_test.cpp)
   add_test(NAME ds4_lane_wave_test COMMAND ds4_lane_wave_test)
+  # maya-ds4's MAYA_DS4_LANE_CCD=1 CCD-affine CPU lane: the env gate, the L3 grouping, the whole-entry
+  # assignment, the sticky map and the group job tables (src/ds4/ds4_lane_ccd.hpp; no GPU)
+  add_executable(ds4_lane_ccd_test tests/ds4_lane_ccd_test.cpp)
+  add_test(NAME ds4_lane_ccd_test COMMAND ds4_lane_ccd_test)
   # maya-ds4's mv_any dispatch: mixed EXL3 and dense batches launch each kernel with its jobs (src/ds4/ds4_mv_any.hpp;
   # no GPU)
   add_executable(ds4_mv_any_test tests/ds4_mv_any_test.cpp)

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -197,6 +198,107 @@ private:
     std::mutex call_mu_;                     // start()..wait() and run() callers, one at a time
     std::atomic<bool> shared_said_{false};   // (its log line once)
 };
+
+/// C11 (the CCD-affine CPU lane, src/ds4/ds4_lane_ccd.hpp): one driver thread per group beside the
+/// caller's group 0 (maya_cache_bench.cpp's Driver): a generation counter, the group's pass, and a
+/// done mark.  The driver sleeps between passes on its condition variable - the pool's workers spin,
+/// and the driver must not steal a core from them.  Pinned to the group's first CPU.
+class GroupDriver {
+public:
+    explicit GroupDriver(int cpu) {
+        th_ = std::thread([this, cpu] {
+            os::pin_self(cpu);
+            int seen = 0;
+            for (;;) {
+                std::function<void()> f;
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait(lk, [&] { return quit_ || gen_ != seen; });
+                    if (quit_) return;
+                    seen = gen_;
+                    f = fn_;
+                }
+                try {
+                    f();
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu_);
+                    err_ = std::current_exception();
+                }
+                done_.store(seen, std::memory_order_release);
+            }
+        });
+    }
+    ~GroupDriver() { stop(); }
+    GroupDriver(const GroupDriver&) = delete;
+    GroupDriver& operator=(const GroupDriver&) = delete;
+    /// Sets the pass, wakes the driver, and returns the generation to await().
+    int kick(const std::function<void()>& fn) {
+        int g = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = fn;
+            std::lock_guard<std::mutex> elk(err_mu_);
+            err_ = nullptr;
+            g = ++gen_;
+        }
+        cv_.notify_all();
+        return g;
+    }
+    void await(int g) {
+        while (done_.load(std::memory_order_acquire) < g) cpu_relax();
+    }
+    /// The pass's exception, if it threw (await() has returned); rethrown by run_groups().
+    std::exception_ptr error() {
+        std::lock_guard<std::mutex> lk(err_mu_);
+        return err_;
+    }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        if (th_.joinable()) th_.join();
+    }
+
+private:
+    std::thread th_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int gen_ = 0;
+    bool quit_ = false;
+    std::function<void()> fn_;
+    std::atomic<int> done_{ 0 };
+    std::mutex err_mu_;
+    std::exception_ptr err_;
+};
+
+/// Drive `G` groups' passes at once (C11): the caller runs group 0's `fn(0)` inline, each
+/// `drivers[g - 1]` runs group g's `fn(g)` on its thread, and the call returns when every group is
+/// done (and throws the first pass exception, after every group has finished).  `fn` and everything
+/// it captures must outlive the call; each driver's stored pass owns a copy of `fn`.  `drivers` must
+/// hold G - 1 drivers (groups 1..G-1); G <= 1 runs the one group on the caller.  Concurrent run_groups
+/// calls over the same drivers must be serialized by the caller (Model::Impl::ccd_call_mu_).
+inline void run_groups(int G, const std::vector<GroupDriver*>& drivers, const std::function<void(int)>& fn) {
+    if (G <= 0) return;
+    std::vector<int> gens((size_t) G, 0);
+    for (int g = 1; g < G; ++g) {
+        const int gg = g;   // (by value: the driver runs the pass after this frame's g is gone)
+        gens[(size_t) g] = drivers[(size_t) (g - 1)]->kick([fn, gg] { fn(gg); });
+    }
+    std::exception_ptr err;
+    try {
+        fn(0);
+    } catch (...) {
+        err = std::current_exception();
+    }
+    for (int g = 1; g < G; ++g) drivers[(size_t) (g - 1)]->await(gens[(size_t) g]);
+    for (int g = 1; g < G; ++g) {
+        const std::exception_ptr e = drivers[(size_t) (g - 1)]->error();
+        if (!err && e) err = e;
+    }
+    if (err) std::rethrow_exception(err);
+}
 
 /// (DS4_FLOW_DOWN_PART) rows [0, rows) of a matrix `pitch` bytes a row: each row's bytes [off, off + len) moved to the
 /// front of the same buffer, side by side (row r to r len).  In place: row r's target ends at (r + 1) len, never past

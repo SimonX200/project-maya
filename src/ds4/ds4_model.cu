@@ -36,6 +36,7 @@
 #include "ds4_fitq_pack.hpp"
 #include "ds4_iq.cuh"
 #include "ds4_kernels.cuh"
+#include "ds4_lane_ccd.hpp"
 #include "ds4_lane_parity.hpp"
 #include "ds4_lane_quant.hpp"
 #include "ds4_lane_wave.hpp"
@@ -2289,6 +2290,16 @@ struct Model::Impl {
     std::string lane_name = "cores";            // the CPU lane's pools: which of lane_cfgs() (tune_lane picks one)
     std::string lane_report;                    // what tune_lane measured
     int NH = 1;                                 // the CPU lane's parts of an expert (the NUMA nodes)
+    // C11 (MAYA_DS4_LANE_CCD=1): CCD-affine CPU lane - whole experts to the L3 / CCD groups of the
+    // lane's CPUs (make_ccd_pools at load); empty: the lane runs as before.  The stock pools above
+    // stay for the steps path and DS4_CPU_FLOW_CHECK's comparison.
+    std::vector<std::vector<int>> ccd_groups;                // the lane's CPUs per L3 group (group 0 first)
+    std::vector<std::unique_ptr<Pool>> ccd_pools;            // one pool per group (its driver CPU excluded)
+    std::vector<std::unique_ptr<GroupDriver>> ccd_drivers;   // groups 1..G-1's driver threads
+    std::vector<GroupDriver*> ccd_drv;                       // ... the same drivers, for run_groups
+    std::vector<int> ccd_sticky;                             // (MAYA_DS4_LANE_CCD_STICKY=1) expert -> group
+    bool ccd_sticky_built = false;
+    std::mutex ccd_call_mu_;                                 // serializes CCD lane calls over the shared drivers
     // the CPU lane's experts read in place from the model's files (one part, the files' layout; the page cache keeps
     // what fits) instead of copied into RAM, and how much of them the load reads ahead (the most-routed first)
     bool file_experts = false;
@@ -7745,7 +7756,10 @@ struct Model::Impl {
                 if (core >= 0) pin_self(core);
                 serve_lane();
             });
-            if (ahead_mode > 0 && !(lane_idle_on() && cpu_threads() > 1)) pf_th = std::thread([this] { prefetch_loop(); });
+            // (C4's idle hook is inactive with CCD on: the stock pools sleep and the CCD pools have
+            //  no hook, so the dedicated prefetch thread drains the queue as without C4)
+            if (ahead_mode > 0 && !(lane_idle_on() && !ccd_lane_on() && cpu_threads() > 1))
+                pf_th = std::thread([this] { prefetch_loop(); });
 #if defined(_WIN32)
             if (file_experts && ip_trim_gb > 0) {   // (the in-place pages' working-set trimmer - see its note by ip_ring)
                 ip_base_ws = os::working_set_bytes();
@@ -14923,7 +14937,46 @@ struct Model::Impl {
         if (bad != nullptr) *bad = !ok;
         return ok ? (int) n : 20000;
     }
-    std::vector<std::unique_ptr<Pool>> pools_for(const LaneCfg& c) const {
+    // CPUs the single-part lane actually uses (service CPU first, then its capped/reordered workers):
+    // DS4_CPU_LANE_CPUS reorder, service CPU removed from workers, lanes-free spare cores and
+    // --cpu-threads cap as pools_for applies them.  Empty for multiple parts.
+    std::vector<int> lane_used_cpus(const LaneCfg& c) const {
+        if (c.cpus.size() != 1 || c.cpus[0].empty()) return {};
+        const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+        static const int spare_cores = [] {
+            const char* v = std::getenv("MAYA_DS4_LANE_FREE");
+            if (v == nullptr) v = std::getenv("DS4_LANE_FREE");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 2;
+        }();
+        size_t logical = 0, used = 0;
+        for (const auto& p : core_threads)
+            for (const os::Core& co : p) logical += co.cpus.size();
+        for (const auto& v : c.cpus) used += v.size();
+        const bool leaves_none = logical == 0 || logical - std::min(logical, used) < (size_t) spare_cores + 1;
+        std::vector<int> v = c.cpus[0];
+        const char* order = ds4_env("DS4_CPU_LANE_CPUS");
+        if (order != nullptr && *order != 0) {
+            std::vector<int> reordered;
+            for (int cpu : cpu_list(order))
+                if (std::find(v.begin(), v.end(), cpu) != v.end() &&
+                    std::find(reordered.begin(), reordered.end(), cpu) == reordered.end())
+                    reordered.push_back(cpu);
+            for (int cpu : v)
+                if (std::find(reordered.begin(), reordered.end(), cpu) == reordered.end())
+                    reordered.push_back(cpu);
+            if (!reordered.empty()) v = std::move(reordered);
+        }
+        if (svc >= 0) v.erase(std::remove(v.begin(), v.end(), svc), v.end());
+        if (o.cpu_threads <= 0 && leaves_none && (int) v.size() > spare_cores + 1)
+            v.resize(v.size() - (size_t) spare_cores);
+        int nw = (int) v.size();
+        if (o.cpu_threads > 0) nw = std::max(0, std::min(nw, o.cpu_threads / NH - 1));
+        std::vector<int> out;
+        if (svc >= 0) out.push_back(svc);
+        for (int i = 0; i < nw && i < (int) v.size(); ++i) out.push_back(v[i]);
+        return out;
+    }
+    std::vector<std::unique_ptr<Pool>> pools_for(const LaneCfg& c, bool ccd_active = false) const {
         std::vector<std::unique_ptr<Pool>> out;
         const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
         // cores of the first part left free beside the service thread's, for the thread that launches the decode's
@@ -14970,9 +15023,13 @@ struct Model::Impl {
                 v.resize(v.size() - (size_t) spare_cores);
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
-            out.push_back(std::make_unique<Pool>(nw, v, lane_spin_us(),
-                                                 lane_idle_on() && nw > 0 ? std::function<bool()>([this] { return lane_idle_work(); })
-                                                                          : std::function<bool()>()));
+            // (C11 active: the stock pools stay for the steps reference and non-IQ fallback layers, but
+            //  sleep (spin 0, no C4 idle hook) so they do not spin beside the CCD pools on the same CPUs)
+            const int spin = ccd_active ? 0 : lane_spin_us();
+            const bool idle = !ccd_active && lane_idle_on() && nw > 0;
+            out.push_back(std::make_unique<Pool>(nw, v, spin,
+                                                 idle ? std::function<bool()>([this] { return lane_idle_work(); })
+                                                      : std::function<bool()>()));
         }
         return out;
     }
@@ -14985,7 +15042,11 @@ struct Model::Impl {
             for (size_t i = 0; i < cfgs.size(); ++i)
                 if (cfgs[i].name == v) pick = i;
         lane_name = cfgs[pick].name;
-        pools = pools_for(cfgs[pick]);
+        const bool ccd_gate = lane_ccd_enabled(ds4_env("DS4_LANE_CCD"));
+        const std::vector<int> ccd_used = ccd_gate ? lane_used_cpus(cfgs[pick]) : std::vector<int>();
+        const std::vector<std::vector<int>> ccd_grp = ccd_gate ? lane_ccd_groups(ccd_used) : std::vector<std::vector<int>>();
+        const bool ccd_will = ccd_gate && NH == 1 && cfgs[pick].cpus.size() == 1 && lane_ccd_groups_usable(ccd_grp);
+        pools = pools_for(cfgs[pick], ccd_will);
         bool spin_bad = false;
         const int spin = lane_spin_us(&spin_bad);
         if (spin_bad)
@@ -14994,6 +15055,9 @@ struct Model::Impl {
         else if (ds4_env("DS4_LANE_SPIN_US") != nullptr)
             std::fprintf(stderr, "ds4: CPU lane: its workers spin %d us idle before they sleep (DS4_LANE_SPIN_US)\n",
                          spin);
+        // C11 (MAYA_DS4_LANE_CCD=1): the CCD-affine pools beside them (a no-op with the gate off or
+        // where the conditions do not hold - the pools above are the lane then, byte for byte)
+        make_ccd_pools(cfgs[pick]);
         (void) gg::mx_tier();   // (measured here, not on the first token)
         // DS4_CPU_W16=1 (MAYA_DS4_CPU_W16): the AVX2 tier's EXL3 codebook products and byte sums in 16-bit lanes
         // (kc::exl3_cpu_set_w16) - fewer port-0 uops a weight on Haswell / Broadwell; the same sums, the same bits.
@@ -15010,6 +15074,77 @@ struct Model::Impl {
                          gg::mx_tier_report());
         }
     }
+    // C11 (MAYA_DS4_LANE_CCD=1, PLAN-ds4-gpu-cpu-lane.md): build the CCD groups' pools - whole experts
+    // to the L3 / CCD groups of the lane's CPUs (sysfs index3/shared_cpu_list, ds4_lane_ccd.hpp).  One
+    // pool per group, its workers on the group's CPUs beside its driver (group 0's is the service
+    // thread that calls the lane; groups 1..G-1 get a GroupDriver thread on the group's first CPU).
+    // NH == 1 and one part only, at least two groups of at least two CPUs each; with the gate off or
+    // the conditions unmet the stock pools above are the lane, byte for byte.  When CCD is on, the
+    // stock pools sleep (spin 0, no C4 idle hook) beside the CCD pools; the prefetch queue is drained
+    // by the dedicated prefetch thread instead of the stock pools' idle hook.
+    void make_ccd_pools(const LaneCfg& c) {
+        ccd_groups.clear();
+        ccd_pools.clear();
+        ccd_drivers.clear();
+        ccd_drv.clear();
+        ccd_sticky.clear();
+        ccd_sticky_built = false;
+        if (!lane_ccd_enabled(ds4_env("DS4_LANE_CCD"))) return;
+        if (NH != 1 || c.cpus.size() != 1) {
+            std::fprintf(stderr, "ds4: CPU lane: DS4_LANE_CCD asks for CCD-affine experts, but the lane runs %d part(s) "
+                                 "(NH %d) - ignored\n", (int) c.cpus.size(), NH);
+            return;
+        }
+        const std::vector<int> used = lane_used_cpus(c);
+        const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+        if (used.empty() || svc < 0 || used[0] != svc) {
+            std::fprintf(stderr, "ds4: CPU lane: DS4_LANE_CCD asks for CCD-affine experts, but the lane has no usable "
+                                 "service CPU and CPU list - ignored\n");
+            return;
+        }
+        ccd_groups = lane_ccd_groups(used);
+        if (!lane_ccd_groups_usable(ccd_groups)) {
+            std::fprintf(stderr, "ds4: CPU lane: DS4_LANE_CCD asks for CCD-affine experts, but the lane's %zu CPUs do not "
+                                 "group into two or more L3 domains of two or more CPUs - ignored\n", used.size());
+            return;
+        }
+        for (size_t g = 0; g < ccd_groups.size(); ++g) {
+            // (the group's driver CPU - its first - left to the driver: group 0's is the service
+            //  thread's CPU (used[0]), groups 1..G-1's a GroupDriver's)
+            std::vector<int> workers(ccd_groups[g].begin() + 1, ccd_groups[g].end());
+            ccd_pools.push_back(std::make_unique<Pool>((int) workers.size(), workers, lane_spin_us()));
+        }
+        for (size_t g = 1; g < ccd_groups.size(); ++g) {
+            ccd_drivers.push_back(std::make_unique<GroupDriver>(ccd_groups[g][0]));
+            ccd_drv.push_back(ccd_drivers.back().get());
+        }
+        std::fprintf(stderr, "ds4: CPU lane: CCD-affine experts (DS4_LANE_CCD=%s): %zu L3 groups over %zu CPUs, sticky %s\n",
+                     ds4_env("DS4_LANE_CCD"), ccd_groups.size(), used.size(),
+                     lane_ccd_sticky_enabled(ds4_env("DS4_LANE_CCD_STICKY")) ? "on" : "off");
+    }
+    // the CCD lane is on: the gate took at load (make_ccd_pools built the groups' pools and drivers),
+    // NH == 1, and every group has its pool
+    bool ccd_lane_on() const {
+        return NH == 1 && !ccd_groups.empty() && ccd_pools.size() == ccd_groups.size() &&
+               ccd_drivers.size() + 1 == ccd_groups.size();
+    }
+    // C11: one pass per CCD group at once - the caller drives group 0, ccd_drivers groups 1..G-1
+    // (ds4_pool.hpp's run_groups)
+    void run_ccd_groups(int G, const std::function<void(int)>& fn) { run_groups(G, ccd_drv, fn); }
+    // (MAYA_DS4_LANE_CCD_STICKY=1) the expert -> group map, built once at the first CCD call from the
+    // read-only profile's counts (the profile is never written); no profile or none counted: the hash
+    // fallback of lane_ccd_sticky_map
+    void ccd_sticky_build() {
+        if (ccd_sticky_built) return;
+        ccd_sticky_built = true;
+        if (!lane_ccd_sticky_enabled(ds4_env("DS4_LANE_CCD_STICKY")) || g.n_exp <= 0) return;
+        // (prof_load: the profile counts read at load, never the live prof - read-only and stable)
+        std::vector<uint64_t> cnt((size_t) g.n_exp, 0);
+        const size_t rows = prof_load.size() / (size_t) g.n_exp;
+        for (size_t r = 0; r < rows; ++r)
+            for (int e = 0; e < g.n_exp; ++e) cnt[(size_t) e] += prof_load[r * (size_t) g.n_exp + (size_t) e];
+        ccd_sticky = lane_ccd_sticky_map(g.n_exp, (int) ccd_groups.size(), cnt.data());
+    }
     // The CPU lane's configuration measured on this host, once its experts are placed: each of lane_cfgs() times the
     // same calls - 4 CPU-lane experts of one token, as a decode step's layer hands the lane, going round 24 experts of
     // one layer so the weights come from RAM and not from the CPU's caches (read once first: the page cache or the
@@ -15021,6 +15156,7 @@ struct Model::Impl {
     static constexpr double kLaneGain = 0.05;
     void tune_lane() {
         if (std::getenv("MAYA_DS4_CPU_LANE") != nullptr || pools.empty()) return;
+        if (ccd_lane_on()) return;   // (C11: the groups are fixed by L3, stock candidate swaps do not touch them)
         std::vector<LaneCfg> cfgs = lane_cfgs();
         cfgs.erase(std::remove_if(cfgs.begin(), cfgs.end(), [](const LaneCfg& c) { return !c.measured; }), cfgs.end());
         if (cfgs.size() < 2) return;   // (one way on this host: nothing to measure)
@@ -15212,13 +15348,18 @@ struct Model::Impl {
         if (!env_spin) {
             static const int sc[] = {512, 2048, 20000};
             double sbest[3] = {1e30, 1e30, 1e30};
+            auto set_spin = [&](int us) {
+                if (!ccd_lane_on())
+                    for (auto& p : pools) p->set_spin_us(us);
+                for (auto& p : ccd_pools) p->set_spin_us(us);
+            };
             std::thread th([&] {
                 if (svc >= 0) pin_self(svc);
                 cpu_experts(l, x.data(), sets[0], (size_t) g.dim);
                 for (int r = 0; r < 3; ++r)
                     for (int i = 0; i < 3; ++i) {
                         const int j = (i + r) % 3;
-                        for (auto& p : pools) p->set_spin_us(sc[j]);
+                        set_spin(sc[j]);
                         std::this_thread::sleep_for(std::chrono::milliseconds(5));
                         std::array<double, 7> t{};
                         for (int c = 0; c < 7; ++c) {
@@ -15237,7 +15378,7 @@ struct Model::Impl {
                 if (sbest[i] < sbest[pick] - 0.05) pick = i;   // (a tie within 0.05 ms keeps the shorter spin)
             if (pick != 0 && sbest[pick] > sbest[0] * (1.0 - 0.03) && sbest[pick] > sbest[0] - 0.05) pick = 0;
             lane_spin_cal_ = sc[pick];
-            for (auto& p : pools) p->set_spin_us(lane_spin_cal_);
+            set_spin(lane_spin_cal_);
             std::fprintf(stderr, "ds4: CPU lane spin: %d us, measured (5 ms idle gap before a 1-expert call): 512 %.3f ms, "
                                  "2048 %.3f ms, 20000 %.3f ms\n", lane_spin_cal_, sbest[0], sbest[1], sbest[2]);
         }
@@ -17079,6 +17220,10 @@ struct Model::Impl {
     // Rows a CPU-lane job: 64 by default; MAYA_DS4_LANE_JOBS targets N jobs per thread (capped at 64); otherwise
     // MAYA_DS4_LANE_WAVE=1 picks wave-balanced row blocks for small calls (ne <= 2) while keeping 64 for ne >= 3.
     int lane_rows(int rows_per_node, int ne, int jobs_unit, int wave_unit, int wave_max_r) const {
+        return lane_rows_on(rows_per_node, ne, pools[0]->size(), jobs_unit, wave_unit, wave_max_r);
+    }
+    // ... the same resolution on `threads` workers instead of the stock pool's (C11: a CCD group's pool)
+    int lane_rows_on(int rows_per_node, int ne, int threads, int jobs_unit, int wave_unit, int wave_max_r) const {
         static const char* vj = ds4_env("DS4_LANE_JOBS");
         static const bool env_jobs = vj != nullptr;
         static const long env_jobs_val = env_jobs ? std::max(0L, std::strtol(vj, nullptr, 10)) : 0L;
@@ -17087,7 +17232,7 @@ struct Model::Impl {
         static const bool env_wave_val = lane_wave_enabled(vw);
         const long jobs = env_jobs ? env_jobs_val : (lane_jobs_cal_ >= 0 ? lane_jobs_cal_ : 0);
         const bool wave = env_wave ? env_wave_val : lane_wave_cal_;
-        return lane_row_block(rows_per_node, ne, pools[0]->size(), jobs, jobs_unit, wave, wave_unit, wave_max_r);
+        return lane_row_block(rows_per_node, ne, threads, jobs, jobs_unit, wave, wave_unit, wave_max_r);
     }
 
     // (DS4_LANE_PAR_QUANT=1) the inputs' quantization to Q8_K split over the lane's pool by blocks (each block's bytes
@@ -17101,6 +17246,9 @@ struct Model::Impl {
     }
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);
+        // C11 (MAYA_DS4_LANE_CCD=1): whole experts on their CCD group (NH == 1 only); every other
+        // shape - NH > 1, the MX / both / EXL3 / parity paths, the gate off - keeps the path below
+        if (ccd_lane_on()) return cpu_experts_iq_ccd(l, x, ents, ldx, ord);
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
         const int RB = lane_rows(FFh, ne, 8, 4, 96), RD = lane_rows(Eh, ne, 8, 8, 96);   // rows a job: gate / up, down
         const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
@@ -17313,6 +17461,289 @@ struct Model::Impl {
             for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
             const std::vector<float> y0(c_yd.begin(), c_yd.begin() + (size_t) rows * E);
             run_steps();
+            const bool bad = std::memcmp(y0.data(), c_yd.data(), y0.size() * 4) != 0;
+            static std::atomic<long long> calls{0}, diffs{0};
+            if (bad) ++diffs;
+            const long long nc = ++calls;
+            if (nc % 256 == 0 || bad)
+                std::fprintf(stderr, "ds4: CPU flow check (iq): %lld calls, %lld differed\n", nc, diffs.load());
+        }
+    }
+
+    // C11 (MAYA_DS4_LANE_CCD=1, PLAN-ds4-gpu-cpu-lane.md): the layer's IQ experts with whole entries
+    // on their CCD group - the lane's CPUs grouped by their L3 (sysfs index3/shared_cpu_list), one
+    // pool per group pinned to its CPUs beside its driver, an expert's rows staying in one CCD's L3
+    // across tokens instead of spreading over every CCD's (the path above does that today, and no L3
+    // keeps any of an expert's lines).  NH == 1 only (ccd_lane_on): one part, so a group's rows are
+    // the expert's rows.  Every row still belongs to exactly one job with the same inputs (the job
+    // tables of ds4_lane_ccd.hpp), so the sums and the answers are the same bit for bit -
+    // DS4_CPU_FLOW_CHECK (set) compares each CCD flow call (ne <= kSlots) against the steps path on
+    // the stock pools.  The
+    // window rows' quantization stays serial on the caller: the XQ ticket path and the parallel
+    // blocks would run on the stock pool beside the groups' batches, and every group's gate / up
+    // jobs would wait across the groups.
+    void cpu_experts_iq_ccd(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx,
+                            const int* ord) {
+        std::lock_guard<std::mutex> ccd_lk(ccd_call_mu_);   // (shared drivers/pools, one CCD call at a time)
+        const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
+        gg::IqCpu fm;
+        std::string ferr;
+        if (!gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, ferr) ||
+            fm.act_bytes > (size_t) E * 4 || fm.h_bytes > (size_t) E * 4) {
+            // (as cpu_experts_iq: expert_layout_mx refuses such a layer at load; stop rather than answer zeros)
+            std::fprintf(stderr, "ds4: layer %d's CPU-lane experts: %s (cannot compute them; aborting)\n", l.il,
+                         ferr.empty() ? "activation rows too large" : ferr.c_str());
+            std::fflush(stderr);
+            std::abort();
+        }
+        const float lim = g.lim;
+        {   // (the prefetch as cpu_experts_iq's, one shot over all entries - every group reads its own
+            // experts, the hint the same os::prefetch_cold over the same ranges)
+            std::vector<std::pair<const void*, size_t>> want;
+            for (const Ent& en : ents)
+                if ((l.ram.empty() || l.ram[(size_t) en.e] < 0) && en.src[0] == nullptr)   // (not the store's)
+                    for (int r = 0; r < 3; ++r) want.push_back({mx_mat(l, en.e, r), mx_part_bytes(l, r)});
+            static const bool pf_all = std::getenv("DS4_IQ_PF_ALL") != nullptr && std::atoi(std::getenv("DS4_IQ_PF_ALL")) != 0;
+            if (pf_all) os::prefetch(want);
+            else os::prefetch_cold(want);
+        }
+        // the activations in c_xh's bytes, as cpu_experts_iq lays them (token t's at row t, a slot's
+        // at kWin + slot)
+        uint8_t* aq = (uint8_t*) c_xh.data();
+        auto x_act = [&](const Ent& en, int i) -> uint8_t* {
+            const int t = en.tok[i];
+            return aq + (size_t) (t < kWin ? t : kWin + en.slot0 + i) * E * 4;
+        };
+        auto x_act_of = [&](int t) -> uint8_t* { return aq + (size_t) t * E * 4; };
+        // (the window's rows to quantize, each once: serial on the caller before the groups start)
+        int xq_tok[kWin];
+        int nq = 0;
+        {
+            bool done[kWin] = {};
+            for (const Ent& en : ents)
+                for (int i = 0; i < en.n; ++i) {
+                    const int t = en.tok[i];
+                    if (t < kWin && !done[t]) {
+                        done[t] = true;
+                        xq_tok[nq++] = t;
+                    }
+                }
+        }
+        for (int q = 0; q < nq; ++q) {
+            const int t = xq_tok[q];
+            gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
+        }
+        static const bool flow = std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
+        const bool do_check =
+            flow && ne <= kSlots && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
+        const bool par_q = lane_par_quant() && !pools.empty();
+        const int G = (int) ccd_groups.size();
+        // (the entries' groups: the sticky map (MAYA_DS4_LANE_CCD_STICKY=1, the read-only profile's
+        //  counts or the hash) keeps an expert on its group across calls; else contiguous balanced
+        //  slices, the first groups taking the extra entries - every entry whole on one group.  With
+        //  the caller's `ord` (a lookahead's order) a group's entries keep the order `ord` gives
+        //  them.)
+        ccd_sticky_build();
+        std::vector<int> grp((size_t) std::max(ne, 0), 0);
+        if (!ccd_sticky.empty()) {
+            for (int j = 0; j < ne; ++j) {
+                const int e = ents[(size_t) j].e;
+                grp[(size_t) j] = (e >= 0 && e < (int) ccd_sticky.size()) ? ccd_sticky[(size_t) e] : 0;
+            }
+        } else {
+            // (whole experts on one group even when a multi-token window splits one expert into
+            //  several entries; unique experts are sliced contiguously over the groups)
+            std::vector<int> expert_group((size_t) std::max(g.n_exp, 0), -1);
+            std::vector<int> uniq;
+            for (int j = 0; j < ne; ++j) {
+                const int e = ents[(size_t) j].e;
+                if (e >= 0 && e < g.n_exp && expert_group[(size_t) e] < 0) {
+                    expert_group[(size_t) e] = 0;
+                    uniq.push_back(e);
+                }
+            }
+            const std::vector<std::vector<int>> slices = lane_ccd_slices((int) uniq.size(), G);
+            for (int g = 0; g < G; ++g)
+                for (int k : slices[(size_t) g]) expert_group[(size_t) uniq[(size_t) k]] = g;
+            for (int j = 0; j < ne; ++j) {
+                const int e = ents[(size_t) j].e;
+                grp[(size_t) j] = (e >= 0 && e < g.n_exp) ? expert_group[(size_t) e] : 0;
+            }
+        }
+        std::vector<std::vector<int>> order((size_t) G);
+        if (ord != nullptr) {
+            for (int k = 0; k < ne; ++k) order[(size_t) grp[(size_t) ord[k]]].push_back(ord[k]);
+        } else {
+            for (int j = 0; j < ne; ++j) order[(size_t) grp[(size_t) j]].push_back(j);
+        }
+        // (DS4_LANE_LPT, as cpu_experts_iq's flow: the group's entries by their token count, the ties
+        //  in their order - the same arithmetic, the same slots and sums)
+        if (flow && ne <= kSlots && ord == nullptr && ne > 1) {
+            static const bool lpt_on = [] {
+                const char* v = ds4_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on)
+                for (int g = 0; g < G; ++g)
+                    std::stable_sort(order[(size_t) g].begin(), order[(size_t) g].end(),
+                                     [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+        }
+        // (each group's job table: the row blocks of its own call - lane_rows' resolution with the
+        //  group's thread count (its pool's workers plus its driver), stock 64 - and the entries
+        //  whole)
+        std::vector<LaneCcdJobs> jobs((size_t) G);
+        for (int g = 0; g < G; ++g) {
+            const int threads = (int) ccd_pools[(size_t) g]->size();
+            const int n_e = (int) order[(size_t) g].size();
+            const int RBg = lane_rows_on(FFh, n_e, threads, 8, 4, 96);
+            const int RDg = lane_rows_on(Eh, n_e, threads, 8, 8, 96);
+            jobs[(size_t) g] = lane_ccd_make_jobs(order[(size_t) g], FFh, Eh, RBg, RDg);
+        }
+        // step 0 / 1 / 2 as cpu_experts_iq's with NH == 1 (part 0's rows are the expert's rows) and
+        // the group's job table: entry t.ents[j / GB]'s gate / up band j % GB into c_xhd, its h
+        // quantized whole, its down band j % DB into c_yd
+        auto step0 = [&](const LaneCcdJobs& t, int j) {
+            const Ent& en = ents[(size_t) t.ents[(size_t) (j / t.GB)]];
+            const int r0 = t.gu_r0(j), r1 = t.gu_r1(j, FF);
+            const void* ap[gg::kMxCpuMaxN];
+            float* hp[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                ap[i] = x_act(en, i);
+                hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF;
+            }
+            gg::iq_cpu_gate_up(fm, ent_part(l, en, 0, 0), ent_part(l, en, 1, 0), ap, en.n, hp, r0, r1, lim);
+        };
+        auto step1 = [&](const LaneCcdJobs& t, int j) {
+            const Ent& en = ents[(size_t) t.ents[(size_t) j]];
+            for (int i = 0; i < en.n; ++i)
+                gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
+                                 aq + (size_t) (kWin + en.slot0 + i) * E * 4);
+        };
+        auto step2 = [&](const LaneCcdJobs& t, int j) {
+            const Ent& en = ents[(size_t) t.ents[(size_t) (j / t.DB)]];
+            const int r0 = t.down_r0(j), r1 = t.down_r1(j, E);
+            const void* hp[gg::kMxCpuMaxN];
+            float* yp[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
+                yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E;
+            }
+            gg::iq_cpu_down(fm, ent_part(l, en, 2, 0), hp, en.n, yp, r0, r1);
+        };
+        // (one FlowCnt line an entry - its gate / up jobs done, its h quantized: every group's jobs
+        //  touch their own entries' counters only, so a wait never crosses the groups)
+        alignas(64) FlowCnt fc[kSlots];
+        if (flow && ne <= kSlots)
+            for (int j = 0; j < ne; ++j)
+                fc[(size_t) j].gu.store(0, std::memory_order_relaxed),
+                    fc[(size_t) j].q.store(0, std::memory_order_relaxed);
+        auto pass = [&](int gidx) {
+            const LaneCcdJobs& t = jobs[(size_t) gidx];
+            const int n_e = (int) t.ents.size();
+            if (n_e == 0) return;   // (a group the entries did not reach: nothing to run)
+            Pool& pool = *ccd_pools[(size_t) gidx];
+            if (flow && ne <= kSlots) {
+                // (the group's batch, entry-major: every entry's GB gate / up tickets, its h quant,
+                //  its DB down tickets - a down job waits only for its own entry's h, whose quant
+                //  waited only for that entry's gate / up jobs, all of this group's)
+                const int J0 = n_e * t.GB, JQ = n_e, J2 = n_e * t.DB;
+                pool.run(J0 + JQ + J2, [&](int j) {
+                    if (j < J0) {
+                        step0(t, j);
+                        fc[(size_t) t.ents[(size_t) (j / t.GB)]].gu.fetch_add(1, std::memory_order_release);
+                        return;
+                    }
+                    j -= J0;
+                    if (j < JQ) {
+                        const size_t e = (size_t) t.ents[(size_t) j];
+                        flow_until(fc[e].gu, t.flow_gu_wait());
+                        step1(t, j);
+                        fc[e].q.store(1, std::memory_order_release);
+                        return;
+                    }
+                    j -= JQ;
+                    flow_until(fc[(size_t) t.ents[(size_t) (j / t.DB)]].q, t.flow_q_wait());
+                    step2(t, j);
+                });
+                return;
+            }
+            // (the phases as two batches on the group's pool, the h quant between them -
+            //  DS4_LANE_PAR_QUANT's block jobs on the same pool, a group's runs never nesting)
+            pool.run(n_e * t.GB, [&](int j) { step0(t, j); });
+            const int nb = fm.d_blk > 0 ? FF / fm.d_blk : 0;
+            if (par_q && nb > 0 && n_e * nb > 1) {
+                constexpr int kBpb = 2;
+                const int jpt = (nb + kBpb - 1) / kBpb;
+                std::vector<int> slots;
+                for (int e : t.ents)
+                    for (int i = 0; i < ents[(size_t) e].n; ++i) slots.push_back(ents[(size_t) e].slot0 + i);
+                const int nsl = (int) slots.size();
+                pool.run(nsl * jpt, [&](int j) {
+                    const int sl = slots[(size_t) (j / jpt)], b0 = (j % jpt) * kBpb, cnt = std::min(kBpb, nb - b0);
+                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF + (size_t) b0 * fm.d_blk,
+                                     cnt * fm.d_blk, aq + (size_t) (kWin + sl) * E * 4 + (size_t) b0 * fm.d_blk_bytes);
+                });
+            } else {
+                for (int j = 0; j < n_e; ++j) step1(t, j);
+            }
+            pool.run(n_e * t.DB, [&](int j) { step2(t, j); });
+        };
+        run_ccd_groups(G, pass);
+        if (do_check) {   // (the CCD flow's outputs against the steps path on the stock pools, bit for
+            //  bit - twice the time; the same comparison and line cpu_experts_iq's check makes)
+            int rows = 0;
+            for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
+            const std::vector<float> y0(c_yd.begin(), c_yd.begin() + (size_t) rows * E);
+            // (the steps path as cpu_experts_iq runs it: the stock row blocks, the stock pools' batches)
+            const int RBs = lane_rows(FFh, ne, 8, 4, 96), RDs = lane_rows(Eh, ne, 8, 8, 96);
+            const int GBs = (FFh + RBs - 1) / RBs, DBs = (Eh + RDs - 1) / RDs;
+            auto sstep0 = [&](int j) {
+                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GBs] : j / GBs)];
+                const int r0 = (j % GBs) * RBs, r1 = std::min(FF, r0 + RBs);
+                const void* ap[gg::kMxCpuMaxN];
+                float* hp[gg::kMxCpuMaxN];
+                for (int i = 0; i < en.n; ++i) {
+                    ap[i] = x_act(en, i);
+                    hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF;
+                }
+                gg::iq_cpu_gate_up(fm, ent_part(l, en, 0, 0), ent_part(l, en, 1, 0), ap, en.n, hp, r0, r1, lim);
+            };
+            auto sstep2 = [&](int j) {
+                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DBs] : j / DBs)];
+                const int r0 = (j % DBs) * RDs, r1 = std::min(E, r0 + RDs);
+                const void* hp[gg::kMxCpuMaxN];
+                float* yp[gg::kMxCpuMaxN];
+                for (int i = 0; i < en.n; ++i) {
+                    hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
+                    yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E;
+                }
+                gg::iq_cpu_down(fm, ent_part(l, en, 2, 0), hp, en.n, yp, r0, r1);
+            };
+            std::function<void(int)> f = [&](int j) { sstep0(j); };
+            run_nodes(ne * GBs, &f);
+            const int nbs = fm.d_blk > 0 ? FF / fm.d_blk : 0;
+            if (par_q && nbs > 0 && ne * nbs > 1) {
+                constexpr int kBpb = 2;
+                const int jpt = (nbs + kBpb - 1) / kBpb;
+                std::vector<int> slots;
+                for (const Ent& en : ents)
+                    for (int i = 0; i < en.n; ++i) slots.push_back(en.slot0 + i);
+                const int nsl = (int) slots.size();
+                pools[0]->run(nsl * jpt, [&](int j) {
+                    const int sl = slots[(size_t) (j / jpt)], b0 = (j % jpt) * kBpb, cnt = std::min(kBpb, nbs - b0);
+                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF + (size_t) b0 * fm.d_blk,
+                                     cnt * fm.d_blk, aq + (size_t) (kWin + sl) * E * 4 + (size_t) b0 * fm.d_blk_bytes);
+                });
+            } else {
+                for (int j = 0; j < ne; ++j) {
+                    const Ent& en = ents[(size_t) (ord != nullptr ? ord[j] : j)];
+                    for (int i = 0; i < en.n; ++i)
+                        gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
+                                         aq + (size_t) (kWin + en.slot0 + i) * E * 4);
+                }
+            }
+            f = [&](int j) { sstep2(j); };
+            run_nodes(ne * DBs, &f);
             const bool bad = std::memcmp(y0.data(), c_yd.data(), y0.size() * 4) != 0;
             static std::atomic<long long> calls{0}, diffs{0};
             if (bad) ++diffs;

@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -295,6 +296,75 @@ int main(int argc, char** argv) {
         }
         if (failures.load()) return 1;
         std::printf("ds4_pool_test: two-pool NUMA pattern ok\n");
+    }
+    {   // C11 (the CCD-affine lane): the group runner - one Pool per group, the caller drives group 0
+        //  and the GroupDrivers groups 1..G-1: every job of every batch once, the groups concurrent,
+        //  and no job of a finished round ever reads that round's state (the drivers' passes outlive
+        //  the round's frame until run_groups awaits them; the destructor stops and joins cleanly)
+        const int GG = 4;
+        std::vector<std::unique_ptr<maya::ds4::Pool>> gpools;
+        std::vector<std::unique_ptr<maya::ds4::GroupDriver>> gdrivers;
+        for (int g = 0; g < GG; ++g) gpools.push_back(std::make_unique<maya::ds4::Pool>(3, std::vector<int>{}, 50));
+        for (int g = 1; g < GG; ++g) gdrivers.push_back(std::make_unique<maya::ds4::GroupDriver>(g));
+        std::vector<maya::ds4::GroupDriver*> ds;
+        for (auto& d : gdrivers) ds.push_back(d.get());
+        const int gr = std::min(rounds, 300);
+        for (int r = 0; r < gr && failures.load() == 0; ++r) {
+            std::vector<std::atomic<int>> hit((size_t) (GG * 16));
+            for (auto& h : hit) h.store(0, std::memory_order_relaxed);
+            std::atomic<int> entered{0};
+            const int expect_tag = (int) (r * 31u + 7u);
+            {
+                auto guard = std::make_unique<int>(expect_tag);
+                std::function<void(int)> fn = [&, tag_ptr = guard.get(), expect_tag](int g) {
+                    if (*tag_ptr != expect_tag) {
+                        fail("group runner: captured state mismatch or UAF", *tag_ptr, expect_tag);
+                        return;
+                    }
+                    if (g < 0 || g >= GG) { fail("group runner: group index out of range", g, GG); return; }
+                    // (the groups run at once: every pass marks its entry, then waits - bounded - for
+                    //  the others; a runner that drove the groups one after another would time out here)
+                    entered.fetch_add(1, std::memory_order_relaxed);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    while (entered.load(std::memory_order_acquire) < GG &&
+                           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30))
+                        std::this_thread::yield();
+                    if (entered.load(std::memory_order_acquire) < GG) {
+                        fail("group runner: the groups did not run concurrently", g, entered.load());
+                        return;
+                    }
+                    // the group's batch on its own pool: 16 jobs, each once
+                    maya::ds4::Pool& p = *gpools[(size_t) g];
+                    p.run(16, [&](int j) {
+                        if (j < 0 || j >= 16) { fail("group runner: job index out of range", j, 16); return; }
+                        hit[(size_t) g * 16 + (size_t) j].fetch_add(1, std::memory_order_relaxed);
+                    });
+                };
+                maya::ds4::run_groups(GG, ds, fn);
+                // poison the captured block: a late job of this round would read it under ASan/TSan
+                *guard = -1;
+            }
+            for (int i = 0; i < GG * 16; ++i)
+                if (hit[(size_t) i].load(std::memory_order_acquire) != 1)
+                    fail("group runner: a job ran not exactly once", i, hit[(size_t) i].load());
+        }
+        if (failures.load()) return 1;
+        std::printf("ds4_pool_test: group runner ok\n");
+    }
+    {   // a driver pass throwing must not hang the caller's await; run_groups rethrows after every group ended
+        maya::ds4::GroupDriver d(2);
+        std::vector<maya::ds4::GroupDriver*> ds{ &d };
+        bool threw = false;
+        try {
+            maya::ds4::run_groups(2, ds, [](int g) {
+                if (g == 1) throw std::runtime_error("driver pass failed");
+            });
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw) fail("group runner: driver exception not rethrown", 0, 0);
+        if (failures.load()) return 1;
+        std::printf("ds4_pool_test: group runner exception ok\n");
     }
     {   // IoQueue: standard workers + prefetch + direct I/O (+ Windows IOCP with decoupled mem_loop)
         test_io_queue(false);
