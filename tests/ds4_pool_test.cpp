@@ -302,5 +302,36 @@ int main(int argc, char** argv) {
         if (failures.load()) return 1;
         std::printf("ds4_pool_test: io_queue ok\n");
     }
+    {   // C4: an idle hook runs on the workers while they spin between batches, then stops and they sleep
+        std::atomic<int> idle_calls{0};
+        std::atomic<bool> keep_working{true};
+        maya::ds4::Pool p(3, {}, 200, [&]() {
+            if (!keep_working.load(std::memory_order_relaxed)) return false;
+            idle_calls.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        if (idle_calls.load(std::memory_order_relaxed) == 0) fail("idle hook did not run", 0, 0);
+        keep_working.store(false, std::memory_order_relaxed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const int sleeping_calls = idle_calls.load(std::memory_order_relaxed);
+        keep_working.store(true, std::memory_order_relaxed);
+        p.poke_idle();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (idle_calls.load(std::memory_order_relaxed) <= sleeping_calls) fail("poke_idle did not wake idle workers", 0, 0);
+        keep_working.store(false, std::memory_order_relaxed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const int before_batch = idle_calls.load(std::memory_order_relaxed);
+        std::vector<std::atomic<int>> hits(16);
+        for (auto& h : hits) h.store(0, std::memory_order_relaxed);
+        p.run(16, [&](int i) { hits[(size_t) i].fetch_add(1, std::memory_order_relaxed); });
+        for (int i = 0; i < 16; ++i)
+            if (hits[(size_t) i].load(std::memory_order_relaxed) != 1) fail("idle-hook pool batch job count", i, 1);
+        if (idle_calls.load(std::memory_order_relaxed) != before_batch) fail("idle hook ran after disabled", 0, 0);
+        p.set_spin_us(50);
+        if (p.spin_us() != 50) fail("set_spin_us", p.spin_us(), 50);
+        if (failures.load()) return 1;
+        std::printf("ds4_pool_test: idle hook + spin setter ok\n");
+    }
     return 0;
 }

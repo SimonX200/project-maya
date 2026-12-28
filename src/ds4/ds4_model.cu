@@ -2810,9 +2810,9 @@ struct Model::Impl {
     std::vector<uint8_t> ahead_rank;   // [layer][1024]: 1 + the expert's rank in the guess a layer before (0: not guessed)
     std::vector<unsigned> ahead_for;   // [layer]: the request (seq) its flags are for
     std::thread pf_th;
-    std::mutex pf_mu;
+    mutable std::mutex pf_mu;
     std::condition_variable pf_cv;
-    std::vector<std::pair<const void*, size_t>> pf_q;
+    mutable std::vector<std::pair<const void*, size_t>> pf_q;
     // Windows only: the in-place experts' pages this process's own reads bring into its working set (the CPU lane's
     // computes, the lookahead's prefetches) are counted in use until trimmed, unlike Linux where the same pages sit in
     // the page cache and count as available - a long decode on a warm-capped pack drains every free GiB that way
@@ -7745,7 +7745,7 @@ struct Model::Impl {
                 if (core >= 0) pin_self(core);
                 serve_lane();
             });
-            if (ahead_mode > 0) pf_th = std::thread([this] { prefetch_loop(); });
+            if (ahead_mode > 0 && !(lane_idle_on() && cpu_threads() > 1)) pf_th = std::thread([this] { prefetch_loop(); });
 #if defined(_WIN32)
             if (file_experts && ip_trim_gb > 0) {   // (the in-place pages' working-set trimmer - see its note by ip_ring)
                 ip_base_ws = os::working_set_bytes();
@@ -7812,6 +7812,7 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: CPU row checks prepared at load for %zu CPU weight types (DS4_CPU_PREPARE_ROWS)\n", types.size());
         }
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
+        tune_lane_kernels();   // (C7: job kernels and idle spin measured on this CPU, unless the env names them)
         // (DS4_LANE_PARITY: the prompt path by the prompt's length unless DS4_PROMPT_PICK says otherwise - the timed choice
         //  goes by this run's speeds and the page cache, and the flow and the windows round differently, so a prompt's
         //  logits would follow the history and the placement again)
@@ -14802,6 +14803,40 @@ struct Model::Impl {
         std::vector<std::vector<int>> cpus;
         bool measured = true;   // (tune_lane times it; false: by hand only)
     };
+    // C7 (PLAN-ds4-gpu-cpu-lane.md): start-up calibration picks (when the matching env is unset) the CPU-lane job
+    // kernels (MAYA_DS4_LANE_JOBS / _WAVE) and the idle spin (MAYA_DS4_LANE_SPIN_US); cpu order is measured by
+    // tune_lane through the cores-rev / cores-ccd-spread candidates.  Bit for bit: only the work's division changes.
+    long lane_jobs_cal_ = -1;   // jobs per thread chosen by tune_lane_kernels (-1: no calibration yet / stock)
+    bool lane_wave_cal_ = false;
+    int lane_spin_cal_ = -1;    // us chosen by tune_lane_kernels (-1: default 20000)
+    // CPUs of one part grouped by their L3 / CCD (sysfs cache/index3/shared_cpu_list), in the original order;
+    // returns the same list untouched where the sysfs read fails or all CPUs share one L3
+    static std::vector<int> ccd_interleaved(const std::vector<int>& v) {
+#if defined(_WIN32)
+        (void) v;
+        return {};
+#else
+        if (v.size() < 3) return {};
+        std::vector<std::pair<std::string, std::vector<int>>> groups;
+        for (int c : v) {
+            const std::string key = read_file("/sys/devices/system/cpu/cpu" + std::to_string(c) +
+                                              "/cache/index3/shared_cpu_list");
+            if (key.empty()) return {};
+            bool found = false;
+            for (auto& g : groups)
+                if (g.first == key) { g.second.push_back(c); found = true; break; }
+            if (!found) groups.emplace_back(key, std::vector<int>{c});
+        }
+        if (groups.size() < 2) return {};
+        std::vector<int> out;
+        size_t most = 0;
+        for (const auto& g : groups) most = std::max(most, g.second.size());
+        for (size_t k = 0; k < most; ++k)
+            for (const auto& g : groups)
+                if (k < g.second.size()) out.push_back(g.second[k]);
+        return out.size() == v.size() ? out : std::vector<int>{};
+#endif
+    }
     std::vector<LaneCfg> lane_cfgs() const {
         std::vector<std::vector<os::Core>> parts = core_threads;
         if ((int) parts.size() < NH && !parts.empty()) {   // (DS4_COPY_NUMA above the host's nodes: split its cores)
@@ -14849,6 +14884,22 @@ struct Model::Impl {
             for (const os::Core& co : core_threads[0]) c.cpus[0].push_back(co.cpus[0]);
             out.push_back(c);
         }
+        // C7 / A9: cpu ordering candidates measured by tune_lane (only one part and no explicit CPU list: an explicit
+        // MAYA_DS4_CPU_LANE_CPUS list already is the order the operator asked for)
+        if (!out[0].cpus.empty() && out[0].cpus.size() == 1 && out[0].cpus[0].size() >= 12 &&
+            ds4_env("DS4_CPU_LANE_CPUS") == nullptr) {
+            LaneCfg rev = out[0];
+            rev.name = "cores-rev";
+            std::reverse(rev.cpus[0].begin(), rev.cpus[0].end());
+            out.push_back(rev);
+            const std::vector<int> inter = ccd_interleaved(out[0].cpus[0]);
+            if (!inter.empty() && inter != out[0].cpus[0]) {
+                LaneCfg spr = out[0];
+                spr.name = "cores-ccd-spread";
+                spr.cpus[0] = inter;
+                out.push_back(spr);
+            }
+        }
         return out;
     }
     // the CPU lane's workers' idle spin before they sleep on their pool's condition variable, us: by default 20 ms,
@@ -14856,10 +14907,12 @@ struct Model::Impl {
     // no spaces), else the default (bad: set, not such a number).  A spin keeps every worker's core busy between the
     // layers that hand the lane experts - on a die the CPU shares with a GPU (an APU) that heat and power can clock
     // down the lane and the GPU; a short spin sleeps them, a layer then wakes them.  No output changes: every row is
-    // one job's sum, whichever thread runs it, whenever it wakes
-    static int lane_spin_us(bool* bad = nullptr) {
+    // one job's sum, whichever thread runs it, whenever it wakes.  With the env unset, C7's start-up calibration's
+    // value (lane_spin_cal_) is used when it chose one.
+    int lane_spin_us(bool* bad = nullptr) const {
         const char* v = ds4_env("DS4_LANE_SPIN_US");
-        const size_t len = v == nullptr ? 0 : std::strlen(v);
+        if (v == nullptr) return lane_spin_cal_ >= 0 ? lane_spin_cal_ : 20000;
+        const size_t len = std::strlen(v);
         bool ok = len >= 1 && len <= 7;
         long n = 0;
         for (size_t i = 0; ok && i < len; ++i) {
@@ -14867,7 +14920,7 @@ struct Model::Impl {
             n = n * 10 + (v[i] - '0');
         }
         ok = ok && n <= 1000000;
-        if (bad != nullptr) *bad = v != nullptr && !ok;
+        if (bad != nullptr) *bad = !ok;
         return ok ? (int) n : 20000;
     }
     std::vector<std::unique_ptr<Pool>> pools_for(const LaneCfg& c) const {
@@ -14917,7 +14970,9 @@ struct Model::Impl {
                 v.resize(v.size() - (size_t) spare_cores);
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
-            out.push_back(std::make_unique<Pool>(nw, v, lane_spin_us()));
+            out.push_back(std::make_unique<Pool>(nw, v, lane_spin_us(),
+                                                 lane_idle_on() && nw > 0 ? std::function<bool()>([this] { return lane_idle_work(); })
+                                                                          : std::function<bool()>()));
         }
         return out;
     }
@@ -14965,7 +15020,7 @@ struct Model::Impl {
     // for), nor with fewer than 8 experts on the lane in any layer.
     static constexpr double kLaneGain = 0.05;
     void tune_lane() {
-        if (o.cpu_threads > 0 || std::getenv("MAYA_DS4_CPU_LANE") != nullptr || pools.empty()) return;
+        if (std::getenv("MAYA_DS4_CPU_LANE") != nullptr || pools.empty()) return;
         std::vector<LaneCfg> cfgs = lane_cfgs();
         cfgs.erase(std::remove_if(cfgs.begin(), cfgs.end(), [](const LaneCfg& c) { return !c.measured; }), cfgs.end());
         if (cfgs.size() < 2) return;   // (one way on this host: nothing to measure)
@@ -15047,6 +15102,146 @@ struct Model::Impl {
         cand.clear();   // (the others' workers stopped)
         std::fprintf(stderr, "ds4: CPU lane: %s, %d threads (measured, %d experts of one token a call: %s)\n",
                      lane_name.c_str(), cpu_threads(), kPer, lane_report.c_str());
+    }
+
+    // C7 (PLAN-ds4-gpu-cpu-lane.md): start-up calibration of the CPU-lane job kernels and the idle spin on this CPU
+    // instead of hand-picked config values.  MAYA_DS4_LANE_CAL (unset or 1: on, 0: off): times the actual CPU-lane
+    // call over representative small calls (1, 2, 3 and 6 experts of one token) for each row-block candidate
+    // (stock 64 rows, MAYA_DS4_LANE_JOBS = 2 / 4 / 8 jobs per thread, with and without MAYA_DS4_LANE_WAVE=1), picks
+    // the fastest when it beats stock by more than 2%, and times the wake latency of a call after a 5 ms idle gap for
+    // spin candidates 512 / 2048 / 20000 us (choosing the faster one; a tie keeps the shorter spin, which leaves the
+    // neighbours more of the core).  Explicit DS4_LANE_JOBS / DS4_LANE_WAVE / DS4_LANE_SPIN_US keep precedence.  Only
+    // the work's division changes - every row is one job's sum, whichever thread runs it - so the answers are the
+    // same bit for bit.  Ordering (MAYA_DS4_CPU_LANE_CPUS / cores-rev / cores-ccd-spread) is measured by tune_lane().
+    static constexpr double kLaneCalGain = 0.02;
+    void tune_lane_kernels() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_LANE_CAL");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (!on || pools.empty() || pools[0]->size() <= 1) return;
+        int il = -1, most = 0;
+        for (int i = 0; i < g.nl; ++i) {
+            int n = 0;
+            for (int e = 0; e < L[(size_t) i].n_exp; ++e) n += L[(size_t) i].slot[(size_t) e] < 0;
+            if (n > most) most = n, il = i;
+        }
+        if (il < 0 || most < 6) return;
+        const Layer& l = L[(size_t) il];
+        std::vector<int> ex;
+        for (int e = 0; e < l.n_exp && ex.size() < 24; ++e)
+            if (l.slot[(size_t) e] < 0) ex.push_back(e);
+        std::vector<std::vector<Ent>> sets;
+        size_t cursor = 0;
+        for (int per : {1, 2, 3, 6}) {
+            std::vector<Ent> set;
+            for (int i = 0; i < per && !ex.empty(); ++i) {
+                Ent en;
+                en.e = ex[cursor % ex.size()];
+                en.n = 1;
+                en.slot0 = i;
+                en.tok[0] = 0;
+                set.push_back(en);
+                ++cursor;
+            }
+            sets.push_back(set);
+        }
+        std::vector<float> x((size_t) g.dim);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = 0.02f * std::sin(0.37f * (float) i);
+        const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+        const bool env_jobs = ds4_env("DS4_LANE_JOBS") != nullptr || ds4_env("DS4_LANE_WAVE") != nullptr;
+        const bool env_spin = ds4_env("DS4_LANE_SPIN_US") != nullptr;
+        struct JC {
+            const char* name;
+            long jobs;
+            bool wave;
+        };
+        static const JC jc[] = {{ "stock", 0, false }, { "jobs2", 2, false }, { "jobs4", 4, false },
+                                { "jobs8", 8, false }, { "jobs4+wave", 4, true }, { "jobs8+wave", 8, true },
+                                { "wave", 0, true }};
+        std::vector<double> jbest(sizeof jc / sizeof jc[0], 1e30);
+        const int spin_before = lane_spin_cal_;
+        const long jobs_before = lane_jobs_cal_;
+        const bool wave_before = lane_wave_cal_;
+        if (!env_jobs) {
+            std::thread th([&] {
+                if (svc >= 0) pin_self(svc);
+                size_t cur = 0;
+                auto call = [&] { cpu_experts(l, x.data(), sets[cur % sets.size()], (size_t) g.dim); ++cur; };
+                auto busy = [&](double ms) {
+                    for (const double t0 = now_ms(); now_ms() - t0 < ms;) call();
+                };
+                for (const auto& s : sets) cpu_experts(l, x.data(), s, (size_t) g.dim);   // (their pages read in)
+                busy(100);
+                constexpr int kRounds = 4, kReps = 8;
+                for (int r = 0; r < kRounds; ++r)
+                    for (size_t j = 0; j < sizeof jc / sizeof jc[0]; ++j) {
+                        const size_t i = (j + (size_t) r) % (sizeof jc / sizeof jc[0]);
+                        lane_jobs_cal_ = jc[i].jobs;
+                        lane_wave_cal_ = jc[i].wave;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                        busy(30);
+                        std::array<double, kReps> t{};
+                        for (int c = 0; c < kReps; ++c) {
+                            const double a = now_ms();
+                            for (const auto& s : sets) cpu_experts(l, x.data(), s, (size_t) g.dim);
+                            t[(size_t) c] = now_ms() - a;
+                        }
+                        lane_jobs_cal_ = jobs_before;
+                        lane_wave_cal_ = wave_before;
+                        std::sort(t.begin(), t.end());
+                        jbest[i] = std::min(jbest[i], 0.5 * (t[kReps / 2 - 1] + t[kReps / 2]));
+                    }
+            });
+            th.join();
+            size_t pick = 0;
+            for (size_t i = 0; i < jbest.size(); ++i)
+                if (jbest[i] < jbest[pick]) pick = i;
+            if (pick != 0 && jbest[pick] > jbest[0] * (1.0 - kLaneCalGain)) pick = 0;
+            lane_jobs_cal_ = jc[pick].jobs;
+            lane_wave_cal_ = jc[pick].wave;
+            std::string rep;
+            for (size_t i = 0; i < jbest.size(); ++i) {
+                char b[48];
+                std::snprintf(b, sizeof b, "%s%s %.2f ms", i ? ", " : "", jc[i].name, jbest[i]);
+                rep += b;
+            }
+            std::fprintf(stderr, "ds4: CPU lane jobs: %s, row blocks measured (%d experts of 1 token a call, %zu sets): %s\n",
+                         jc[pick].name, 1, sets.size(), rep.c_str());
+        }
+        if (!env_spin) {
+            static const int sc[] = {512, 2048, 20000};
+            double sbest[3] = {1e30, 1e30, 1e30};
+            std::thread th([&] {
+                if (svc >= 0) pin_self(svc);
+                cpu_experts(l, x.data(), sets[0], (size_t) g.dim);
+                for (int r = 0; r < 3; ++r)
+                    for (int i = 0; i < 3; ++i) {
+                        const int j = (i + r) % 3;
+                        for (auto& p : pools) p->set_spin_us(sc[j]);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        std::array<double, 7> t{};
+                        for (int c = 0; c < 7; ++c) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            const double a = now_ms();
+                            cpu_experts(l, x.data(), sets[0], (size_t) g.dim);
+                            t[(size_t) c] = now_ms() - a;
+                        }
+                        std::sort(t.begin(), t.end());
+                        sbest[j] = std::min(sbest[j], t[t.size() / 2]);
+                    }
+            });
+            th.join();
+            int pick = 0;
+            for (int i = 1; i < 3; ++i)
+                if (sbest[i] < sbest[pick] - 0.05) pick = i;   // (a tie within 0.05 ms keeps the shorter spin)
+            if (pick != 0 && sbest[pick] > sbest[0] * (1.0 - 0.03) && sbest[pick] > sbest[0] - 0.05) pick = 0;
+            lane_spin_cal_ = sc[pick];
+            for (auto& p : pools) p->set_spin_us(lane_spin_cal_);
+            std::fprintf(stderr, "ds4: CPU lane spin: %d us, measured (5 ms idle gap before a 1-expert call): 512 %.3f ms, "
+                                 "2048 %.3f ms, 20000 %.3f ms\n", lane_spin_cal_, sbest[0], sbest[1], sbest[2]);
+        }
+        (void) spin_before;
     }
 
     // DS4_MULTI_ATTN (--parallel; on unless =0): a multi step's attention for all its rows in one launch a step where
@@ -16884,11 +17079,14 @@ struct Model::Impl {
     // Rows a CPU-lane job: 64 by default; MAYA_DS4_LANE_JOBS targets N jobs per thread (capped at 64); otherwise
     // MAYA_DS4_LANE_WAVE=1 picks wave-balanced row blocks for small calls (ne <= 2) while keeping 64 for ne >= 3.
     int lane_rows(int rows_per_node, int ne, int jobs_unit, int wave_unit, int wave_max_r) const {
-        static const long jobs = [] {
-            const char* v = ds4_env("DS4_LANE_JOBS");
-            return v != nullptr ? std::max(0L, std::strtol(v, nullptr, 10)) : 0L;
-        }();
-        static const bool wave = lane_wave_enabled(ds4_env("DS4_LANE_WAVE"));
+        static const char* vj = ds4_env("DS4_LANE_JOBS");
+        static const bool env_jobs = vj != nullptr;
+        static const long env_jobs_val = env_jobs ? std::max(0L, std::strtol(vj, nullptr, 10)) : 0L;
+        static const char* vw = ds4_env("DS4_LANE_WAVE");
+        static const bool env_wave = vw != nullptr;
+        static const bool env_wave_val = lane_wave_enabled(vw);
+        const long jobs = env_jobs ? env_jobs_val : (lane_jobs_cal_ >= 0 ? lane_jobs_cal_ : 0);
+        const bool wave = env_wave ? env_wave_val : lane_wave_cal_;
         return lane_row_block(rows_per_node, ne, pools[0]->size(), jobs, jobs_unit, wave, wave_unit, wave_max_r);
     }
 
@@ -19087,6 +19285,33 @@ struct Model::Impl {
                          (long long) (st.swaps - s0), now_ms() - t0, rounds, settle_ms());
     }
 
+    // C4 (PLAN-ds4-gpu-cpu-lane.md): the lane's idle window filled with the lookahead's read-ahead of the next experts.
+    // MAYA_DS4_LANE_IDLE=1 (alias DS4_LANE_IDLE): the pool workers' idle spin drains pf_q one range each (os::prefetch
+    // = OS read-ahead of the file mapping, I/O only), instead of the dedicated prefetch thread; nothing else changes,
+    // the bytes and the answers stay the same.  Off by default until measured.
+    static bool lane_idle_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_LANE_IDLE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    // one range for an idle worker (thread-safe: the queue under pf_mu); false when the queue is empty or quitting
+    bool lane_idle_work() const {
+        if (!lane_idle_on() || quit.load(std::memory_order_relaxed)) return false;
+        std::pair<const void*, size_t> r;
+        {
+            std::lock_guard<std::mutex> lk(pf_mu);
+            if (pf_q.empty()) return false;
+            r = pf_q.back();
+            pf_q.pop_back();
+        }
+        if (r.first != nullptr && r.second != 0) {
+            std::vector<std::pair<const void*, size_t>> one{r};
+            os::prefetch_cold(one);
+        }
+        return true;
+    }
     // lookahead's thread: the ranges the CPU lane asked for, read in (os::prefetch) off the lane, which computes
     void prefetch_loop() {
         std::vector<std::pair<const void*, size_t>> b;
@@ -19179,7 +19404,12 @@ struct Model::Impl {
             std::lock_guard<std::mutex> lk(pf_mu);
             pf_q.insert(pf_q.end(), pf_want.begin(), pf_want.end());
         }
-        pf_cv.notify_one();
+        if (lane_idle_on() && !pools.empty()) {
+            for (auto& pl : pools)
+                if (pl->size() > 1) pl->poke_idle();   // (C4: sleeping workers wake and drain the ranges in their idle spin)
+        } else {
+            pf_cv.notify_one();
+        }
     }
 
     // (the in-place trimmer, above) a range of a file's mapping this process is about to read or has just read: noted

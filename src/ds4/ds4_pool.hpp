@@ -4,6 +4,7 @@
 // of the current one; idle workers spin for a while, then sleep on a condition variable.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -35,7 +36,12 @@ inline void cpu_relax() {
 
 class Pool {
 public:
-    explicit Pool(int n, const std::vector<int>& cpus = {}, int spin_us = 200) : spin_us_(spin_us) {
+    // idle (optional): work the workers may do while they spin waiting for a batch; true = did work, keep spinning /
+    // poll again, false = nothing to do, sleep on the condition variable.  Called by every worker that is idle, so it
+    // must be thread-safe and must not block for long (the caller's C4 lane-idle prefetch queue pops one range each).
+    explicit Pool(int n, const std::vector<int>& cpus = {}, int spin_us = 200,
+                  std::function<bool()> idle = nullptr)
+        : spin_us_(spin_us), idle_(std::move(idle)) {
         for (int i = 0; i < n; ++i) {
             th_.emplace_back([this] { loop(); });
             if (!cpus.empty()) os::pin_thread(th_.back(), cpus[(size_t) i % cpus.size()]);
@@ -50,6 +56,15 @@ public:
         for (auto& t : th_) t.join();
     }
     int size() const { return (int) th_.size() + 1; }
+    /// Change the workers' idle spin (C7 calibration measures wake-up latency for several values; workers read it atomically)
+    void set_spin_us(int us) { spin_us_.store(std::max(0, us), std::memory_order_relaxed); }
+    int spin_us() const { return spin_us_.load(std::memory_order_relaxed); }
+    /// Wake idle workers for queued idle work (C4: new prefetch ranges arrived while the workers slept); each worker
+    /// calls the idle hook once, so it must be set at construction or nothing wakes
+    void poke_idle() {
+        idle_gen_.fetch_add(1, std::memory_order_release);
+        cv_.notify_all();
+    }
 
     /// One batch at a time: the pool has one batch's state (fn_, n_, done_), so a second thread's run() or start()
     /// waits for the first's to end (#1421, #2113: two threads overlapping batches mixed fn_ or outlived stack lambdas).
@@ -128,18 +143,34 @@ private:
     void loop() {
         uint64_t seen = 0;   // (gen_ at construction: a batch start()ed before this thread first ran is still new)
         for (;;) {
-            const auto t0 = std::chrono::steady_clock::now();
+            auto t0 = std::chrono::steady_clock::now();
             uint64_t g;
             unsigned spin = 0;   // (the clock read every 256 spins only: the loop itself is a few ns, the vDSO
+            uint64_t seen_idle = idle_gen_.load(std::memory_order_acquire);
             for (;;) {           //  clock_gettime it made each iteration was a third of the lane's samples)
                 g = gen_.load(std::memory_order_acquire);
                 if (g != seen || quit_.load(std::memory_order_relaxed)) break;
+                const uint64_t ig = idle_gen_.load(std::memory_order_acquire);
+                if (ig != seen_idle) {   // (a poke arrived while sleeping: run the idle hook)
+                    seen_idle = ig;
+                    if (idle_ != nullptr && idle_()) {
+                        t0 = std::chrono::steady_clock::now();
+                        continue;
+                    }
+                }
                 cpu_relax();
                 if ((++spin & 0xffu) == 0 &&
-                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
+                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed))) {
+                    if (idle_ != nullptr && idle_()) {   // (work in the idle window: keep spinning and poll again)
+                        t0 = std::chrono::steady_clock::now();
+                        continue;
+                    }
                     std::unique_lock<std::mutex> lk(mu_);
                     sleeping_.fetch_add(1);
-                    cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
+                    cv_.wait(lk, [&] {
+                        return gen_.load(std::memory_order_acquire) != seen || quit_.load() ||
+                               idle_gen_.load(std::memory_order_acquire) != seen_idle;
+                    });
                     sleeping_.fetch_sub(1);
                 }
             }
@@ -150,10 +181,12 @@ private:
     }
 
     std::vector<std::thread> th_;
-    int spin_us_;
+    std::atomic<int> spin_us_;
+    std::function<bool()> idle_;
     int n_ = 0;   // the current batch's size (protected by call_mu_)
     std::atomic<const std::function<void(int)>*> fn_{nullptr};
     alignas(64) std::atomic<uint64_t> ticket_{0};
+    alignas(64) std::atomic<uint64_t> idle_gen_{0};
     alignas(64) std::atomic<uint64_t> gen_{0};
     alignas(64) std::atomic<int> total_{0};
     alignas(64) std::atomic<int> done_{0};
