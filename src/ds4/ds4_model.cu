@@ -1584,6 +1584,87 @@ struct Group {
         }
     };
     std::shared_ptr<CpuPrefill> cpre;
+    // DS4_PREFILL_CPU_NATIVE: the prompt lane for the native IQ packs (FITQ). Where CpuPrefill takes the EXL3
+    // experts of a TP group over the host reducer, this takes whole experts of this group's RAM-tier IQ2 experts
+    // onto the engine's own CPU worker pools while the ring copies run, and adds their sums back into the
+    // chunk's accumulation through moe_combine - no host reducer, no member count beyond two. Two slots, as
+    // CpuPrefill: the lead's D2H stages layer L+1 while the lane computes L.
+    struct NativePrefill {
+        int dev = -1, C = 0, D = 0, FF = 0, cap_rows = 0;
+        int max_rows = 28;                    // (DS4_NP_MAX_ROWS: a CPU expert's most rows)
+        int cap_total = 1024;                 // (DS4_NP_CAP_ROWS: most CPU row-instances a layer's chunk)
+        double blob_ms = 0.09, row_ms = 0.004, beta = 0.6;   // (DS4_NP_BLOB_MS / _ROW_MS / _BETA)
+        double link_gbs = 0.0;                // (the members' slowest H2D link, for the saved-time estimate)
+        gg::IqCpu fm;
+        bool fm_ok = false;
+        bool ready = false;
+        // pinned host, two slots
+        uint16_t* x16_h[2] = {nullptr, nullptr};      // [C][D] the chunk's activations, F16 as the device's
+        int* ridx_h[2] = {nullptr, nullptr};          // [C][kPicks] the chunk's routing
+        float* rw_h[2] = {nullptr, nullptr};          // [C][kPicks] its weights
+        int* pos_h[2] = {nullptr, nullptr};           // [C][kPicks]: the lane rows' compact indices, -1 elsewhere
+        float* w_h[2] = {nullptr, nullptr};           // [C][kPicks]: their combine weights
+        uint8_t* aq_h[2] = {nullptr, nullptr};        // [cap_rows] of gu_act, then [cap_rows] of d_act
+        float* hd_h[2] = {nullptr, nullptr};          // [cap_rows][FF] gate/up's output, unquantized
+        float* y_h[2] = {nullptr, nullptr};           // [cap_rows][D] the experts' sums, one row an instance
+        // the lead's device, two slots
+        float* y_dev[2] = {nullptr, nullptr};
+        int* pos_dev[2] = {nullptr, nullptr};
+        float* w_dev[2] = {nullptr, nullptr};
+        cudaEvent_t ev_in[2] = {nullptr, nullptr};     // (the slot's x16 D2H landed)
+        cudaEvent_t ev_rec = nullptr;                  // (the compute stream's queue up to the staging, for s2)
+        cudaEvent_t ev_up[2] = {nullptr, nullptr};    // (the slot's upload read its pinned rows out)
+        CpuPrefillSync sync;
+        // the lane's own thread: it takes the jobs and runs them on the engine's worker pools
+        std::mutex mu;
+        std::condition_variable cv;
+        struct Job {
+            int sl = 0, T = 0;
+            uint64_t seq = 0;
+            const Layer* L0 = nullptr;
+            std::vector<int> exp_ids;   // (picked experts, the host_list order's ascending rows)
+        };
+        std::deque<Job> q;
+        bool have = false, quit = false, busy = false;
+        std::thread worker;
+        int nR[2] = {0, 0};             // (the worker's row count, published before ready_seq)
+        std::atomic<long long> st_layers{0}, st_exps{0}, st_rows{0}, st_ns{0}, st_wake{0};
+        std::atomic<double> st_saved{0.0};
+        void drain() {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return q.empty() && !busy; });
+        }
+        ~NativePrefill() {
+            sync.mark_abort();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                quit = true;
+            }
+            cv.notify_all();
+            if (worker.joinable()) worker.join();
+            if (st_layers.load() > 0)
+                std::fprintf(stderr, "ds4 nprefill: %lld layers, %lld experts (%lld rows), %.1f ms lane, %.2f GB/GPU "
+                                     "PCIe saved (wake %lld)\n",
+                             st_layers.load(), st_exps.load(), st_rows.load(), (double) st_ns.load() / 1e6,
+                             st_saved.load() / 1e9, st_wake.load());
+            if (dev >= 0) cudaSetDevice(dev);
+            for (int sl = 0; sl < 2; ++sl) {
+                if (y_dev[sl] != nullptr) cudaFree(y_dev[sl]);
+                if (pos_dev[sl] != nullptr) cudaFree(pos_dev[sl]);
+                if (w_dev[sl] != nullptr) cudaFree(w_dev[sl]);
+                if (ev_in[sl] != nullptr) cudaEventDestroy(ev_in[sl]);
+                if (ev_up[sl] != nullptr) cudaEventDestroy(ev_up[sl]);                if (x16_h[sl] != nullptr) cudaFreeHost(x16_h[sl]);
+                if (ridx_h[sl] != nullptr) cudaFreeHost(ridx_h[sl]);
+                if (rw_h[sl] != nullptr) cudaFreeHost(rw_h[sl]);
+                if (pos_h[sl] != nullptr) cudaFreeHost(pos_h[sl]);
+                if (w_h[sl] != nullptr) cudaFreeHost(w_h[sl]);
+                if (aq_h[sl] != nullptr) cudaFreeHost(aq_h[sl]);
+                if (hd_h[sl] != nullptr) cudaFreeHost(hd_h[sl]);
+                if (y_h[sl] != nullptr) cudaFreeHost(y_h[sl]);
+            }
+        }
+    };
+    std::shared_ptr<NativePrefill> np;
     // TP-sharded indexer all-gather staging (DS4_INDEX_SHARD): two slots of topk (+ cand when cand_src exists)
     int* ix_topk[2] = {nullptr, nullptr};
     int* ix_cand[2] = {nullptr, nullptr};
@@ -1712,6 +1793,10 @@ struct Model::Impl {
             if (G.cpre) {
                 G.cpre->sync.mark_abort();
                 G.cpre->cv.notify_all();
+            }
+            if (G.np) {
+                G.np->sync.mark_abort();
+                G.np->cv.notify_all();
             }
             if (G.hred) G.hred->abort_run();
             if (G.ix_sync) G.ix_sync->abort_and_wake(G.ix_flag, G.ix_ack, G.arb.nm);
@@ -3668,14 +3753,21 @@ struct Model::Impl {
                 G.cpre->sync.mark_abort();
                 G.cpre->cv.notify_all();
             }
+            if (G.np) {
+                G.np->sync.mark_abort();
+                G.np->cv.notify_all();
+            }
             if (G.hred) G.hred->abort_run();
         }
         for (auto& G : groups)
             if (G.cpre) G.cpre->drain();
         for (auto& G : groups)
+            if (G.np) G.np->drain();
+        for (auto& G : groups)
             if (G.hred) G.hred->drain();
         for (auto& G : groups) G.hred.reset();
         for (auto& G : groups) G.cpre.reset();
+        for (auto& G : groups) G.np.reset();
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i]) {
                 cudaSetDevice(devs[i].id);
@@ -7661,6 +7753,7 @@ struct Model::Impl {
                 }
             }
             init_cpu_prefill();
+            init_native_prefill();
             for (Layer& l : L) {
                 if (l.mtp) continue;
                 for (int m = 0; m < l.nm; ++m) {   // (each member its own: the flow's members decide them each)
@@ -9102,6 +9195,346 @@ struct Model::Impl {
         cp.sync.mark_job_ok(sl, job.seq);
     }
 
+    // ---- DS4_PREFILL_CPU_NATIVE: the prompt lane for the native IQ packs
+    static int np_env() {
+        static const int v = [] {
+            const char* e = std::getenv("DS4_PREFILL_CPU_NATIVE");
+            return e != nullptr ? std::atoi(e) : 0;
+        }();
+        return v;
+    }
+    static int np_getenv_i(const char* k, int d) {
+        const char* v = std::getenv(k);
+        return v != nullptr ? std::atoi(v) : d;
+    }
+    bool native_prefill_enabled() const {
+        if (np_env() == 0) return false;
+        if (NH != 1) {   // (the host parts' lanes run one pool per node - the lane's job table here drives one)
+            if (std::getenv("DS4_PREFILL_CPU_NATIVE") != nullptr)
+                std::fprintf(stderr, "ds4 nprefill: off - %d host parts (NH > 1) need per-node pools\n", NH);
+            return false;
+        }
+        if (pools.empty() || total_cpu_pool_threads() < 8) return false;
+        if (g.dim % 128 != 0 || g.ff % 128 != 0) return false;
+        return true;
+    }
+    const uint8_t* np_blob(const Layer& l, int e, int r) const { return mx_part_ptr(l, e, r, 0); }
+    bool native_layer_static_ok(const Layer& L0) const {
+        if (L0.mtp || L0.host_list.empty() || L0.packed_host || L0.n_cls > 1 ||
+            L0.lay.fmt != fq::kFmtFITQ || L0.k_exp > kPicks) return false;
+        return gg::expert_type(L0.lay, 0) == np_fm_tg && gg::expert_type(L0.lay, 2) == np_fm_td;
+    }
+    void init_native_prefill() {
+        if (!native_prefill_enabled()) return;
+        // one IQ format for the whole pack: the trunk's first streamed MoE layer decides, native_layer_static_ok
+        // holds every other layer to it
+        gg::IqCpu fm{};
+        std::string ferr;
+        int tg = -1, td = -1;
+        for (const Layer& l : L) {
+            if (l.mtp || l.k_exp <= 0 || l.lay.fmt != fq::kFmtFITQ) continue;
+            tg = gg::expert_type(l.lay, 0);
+            td = gg::expert_type(l.lay, 2);
+            break;
+        }
+        if (tg < 0 || !gg::iq_cpu_fmt(tg, td, g.dim, g.ff, fm, ferr)) {
+            std::fprintf(stderr, "ds4 nprefill: off - %s\n", ferr.empty() ? "no native IQ MoE layer" : ferr.c_str());
+            return;
+        }
+        np_fm_tg = tg;
+        np_fm_td = td;
+        auto np = std::make_shared<Group::NativePrefill>();
+        np->fm = fm;
+        np->fm_ok = true;
+        static const auto np_i = [](const char* k, int d) { const char* v = std::getenv(k); return v != nullptr ? std::atoi(v) : d; };
+        static const auto np_d = [](const char* k, double d) { const char* v = std::getenv(k); return v != nullptr ? std::atof(v) : d; };
+        np->max_rows = std::max(1, np_i("DS4_NP_MAX_ROWS", 28));
+        np->cap_total = std::max(64, np_i("DS4_NP_CAP_ROWS", 1024));
+        np->blob_ms = std::max(0.005, np_d("DS4_NP_BLOB_MS", 0.09));
+        np->row_ms = std::max(0.0, np_d("DS4_NP_ROW_MS", 0.004));
+        np->beta = std::min(1.0, std::max(0.05, np_d("DS4_NP_BETA", 0.6)));
+        int min_C = 0;
+        double min_link = 0.0;
+        int lead_id = -1;
+        for (Group& G : groups) {
+            if (G.arb.nm <= 1 || G.arb.nm > 16) continue;
+            if (lead_id < 0) lead_id = devs[(size_t) G.mem[0]].id;
+            for (int di : G.mem) {
+                Dev& d = devs[(size_t) di];
+                const Chunk* cp = chunks[(size_t) di].get();
+                if (cp == nullptr || cp->flow || cp->ring == nullptr || cp->C < 256) { np.reset(); return; }
+                min_C = min_C == 0 ? cp->C : std::min(min_C, cp->C);
+                const double lgbs = link_h2d(d) / 1e9;
+                if (lgbs > 0.1) min_link = min_link == 0.0 ? lgbs : std::min(min_link, lgbs);
+            }
+        }
+        if (lead_id < 0 || min_C < 256) return;
+        np->dev = lead_id;
+        np->C = min_C;
+        np->D = g.dim;
+        np->FF = g.ff;
+        np->cap_rows = std::min(min_C, np->cap_total);
+        np->link_gbs = min_link;
+        cudaSetDevice(lead_id);
+        bool ok = true;
+        const size_t aq_row = std::max(fm.act_bytes, (size_t) g.dim * 4) + std::max(fm.h_bytes, (size_t) g.ff * 4);
+        for (int sl = 0; sl < 2 && ok; ++sl) {
+            ok = ok && cudaHostAlloc(&np->x16_h[sl], (size_t) np->C * (size_t) np->D * 2, cudaHostAllocPortable) == cudaSuccess;
+            ok = ok && cudaHostAlloc(&np->ridx_h[sl], (size_t) np->C * kPicks * sizeof(int), cudaHostAllocPortable) == cudaSuccess;
+            ok = ok && cudaHostAlloc(&np->rw_h[sl], (size_t) np->C * kPicks * sizeof(float), cudaHostAllocPortable) == cudaSuccess;
+            ok = ok && cudaHostAlloc(&np->pos_h[sl], (size_t) np->C * kPicks * sizeof(int), cudaHostAllocPortable) == cudaSuccess;
+            ok = ok && cudaHostAlloc(&np->w_h[sl], (size_t) np->C * kPicks * sizeof(float), cudaHostAllocPortable) == cudaSuccess;
+            ok = ok && cudaHostAlloc(&np->aq_h[sl], (size_t) np->cap_rows * aq_row, cudaHostAllocPortable) == cudaSuccess;
+            ok = ok && cudaHostAlloc(&np->hd_h[sl], (size_t) np->cap_rows * (size_t) np->FF * 4, cudaHostAllocPortable) == cudaSuccess;
+            ok = ok && cudaHostAlloc(&np->y_h[sl], (size_t) np->cap_rows * (size_t) np->D * 4, cudaHostAllocPortable) == cudaSuccess;
+            if (ok) {
+                std::memset(np->pos_h[sl], 0xff, (size_t) np->C * kPicks * sizeof(int));
+                std::memset(np->w_h[sl], 0, (size_t) np->C * kPicks * sizeof(float));
+            }
+            ok = ok && cudaMalloc(&np->y_dev[sl], (size_t) np->cap_rows * (size_t) np->D * 4) == cudaSuccess;
+            ok = ok && cudaMalloc(&np->pos_dev[sl], (size_t) np->C * kPicks * sizeof(int)) == cudaSuccess;
+            ok = ok && cudaMalloc(&np->w_dev[sl], (size_t) np->C * kPicks * sizeof(float)) == cudaSuccess;
+            ok = ok && cudaEventCreateWithFlags(&np->ev_in[sl], cudaEventDisableTiming) == cudaSuccess;
+            ok = ok && cudaEventCreateWithFlags(&np->ev_up[sl], cudaEventDisableTiming) == cudaSuccess;
+        }
+        ok = ok && cudaEventCreateWithFlags(&np->ev_rec, cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            std::fprintf(stderr, "ds4 nprefill: off - the staging would not allocate\n");
+            return;   // (the shared_ptr's destructor frees what it got)
+        }
+        Group::NativePrefill* raw = np.get();
+        np->worker = std::thread([this, raw] { native_prefill_worker(raw); });
+        np->ready = true;
+        for (Group& G : groups) G.np = np;
+        std::fprintf(stderr, "ds4 nprefill: the prompt lane takes whole IQ experts (%d..%d rows) of streamed layers "
+                             "onto %d CPU threads; blob %.2f ms, row %.3f ms, beta %.2f, cap %d rows (DS4_PREFILL_CPU_NATIVE=0 "
+                             "disables)\n", 1, np->max_rows, total_cpu_pool_threads(), np->blob_ms, np->row_ms, np->beta,
+                     np->cap_rows);
+    }
+    int np_fm_tg = -1, np_fm_td = -1;   // (the pack's one IQ pair, init_native_prefill's)
+    // all group members' chunks take the streamed-batch path with a ring, the layer's a native IQ one
+    bool native_group_ok(const Layer& L0, int nm, int T, const Group& grp) const {
+        if (grp.np == nullptr || !grp.np->ready || !native_layer_static_ok(L0)) return false;
+        if (T < 256 || T > grp.np->C) return false;
+        (void) nm;
+        return true;
+    }
+    // the deterministic split of this layer's streamed experts: the fewest-rows ones whose lane time (the pack's
+    // measured blob + row costs, no online state - every member decides the same set from the same bounds) stays
+    // under beta of the PCIe time the rest still costs
+    int pick_cpu_experts_native(const Layer& L0, const Group& G, const std::vector<int>& b, int T,
+                                std::vector<char>& cpu_skip, std::vector<int>* exp_out) const {
+        Group::NativePrefill& np = *G.np;
+        const size_t nh = L0.host_list.size();
+        cpu_skip.assign(nh, 0);
+        if (exp_out != nullptr) exp_out->clear();
+        if ((size_t) T * kPicks > (size_t) np.C * kPicks) return 0;
+        std::vector<std::pair<int, int>> cands;   // (rows, j)
+        int total_picked = 0;
+        for (size_t j = (size_t) L0.yc_n; j < nh; ++j) {
+            const int v = L0.pv_n + (int) j;
+            const int r = b[(size_t) v + 1] - b[(size_t) v];
+            if (r <= 0) continue;
+            ++total_picked;
+            if (r > np.max_rows) continue;
+            const int e = L0.host_list[j];
+            bool read_ok = !L0.ram.empty() && L0.ram[(size_t) e] >= 0;   // (v1: the RAM-tier copies only)
+            if (!read_ok) continue;
+            cands.emplace_back(r, (int) j);
+        }
+        if (cands.empty()) return 0;
+        std::sort(cands.begin(), cands.end());
+        double full_mb = (double) unit(member(L0, 0)) / 1e6;   // (this member's part of a blob)
+        const double t_gpu_exp = full_mb / (np.link_gbs > 0.5 ? np.link_gbs : 6.5);
+        double t_cpu = 0.0;
+        int n_cpu = 0, sum_rows = 0;
+        for (const auto& pr : cands) {
+            const int r = pr.first, j = pr.second;
+            if (sum_rows + r > np.cap_rows) continue;
+            const double te = np.blob_ms + (double) r * np.row_ms;
+            const double rem_ms = (double) std::max(0, total_picked - (n_cpu + 1)) * t_gpu_exp;
+            if (t_cpu + te > np.beta * rem_ms) break;
+            t_cpu += te;
+            sum_rows += r;
+            ++n_cpu;
+            cpu_skip[(size_t) j] = 1;
+            if (exp_out != nullptr) exp_out->push_back(L0.host_list[(size_t) j]);
+        }
+        return n_cpu;
+    }
+    void native_prefill_worker(Group::NativePrefill* raw) {
+        const int dev_id = raw->dev;
+        const int D = raw->D, FF = raw->FF;
+        const gg::IqCpu fm = raw->fm;
+        cudaSetDevice(dev_id);
+        for (;;) {
+            Group::NativePrefill::Job job;
+            {
+                std::unique_lock<std::mutex> lk(raw->mu);
+                raw->cv.wait(lk, [&] { return raw->quit || !raw->q.empty(); });
+                if (raw->q.empty()) return;
+                job = std::move(raw->q.front());
+                raw->q.pop_front();
+                raw->busy = true;
+            }
+            if (!raw->sync.abort.load(std::memory_order_acquire))
+                native_prefill_job(*raw, job);
+            else
+                raw->sync.mark_job_ok(job.sl, job.seq);   // (the lead's combine wait must not hang)
+            {
+                std::lock_guard<std::mutex> lk(raw->mu);
+                raw->busy = false;
+                if (raw->q.empty()) raw->cv.notify_all();
+            }
+        }
+    }
+    void native_prefill_job(Group::NativePrefill& np, const Group::NativePrefill::Job& job) {
+        const int sl = job.sl, T = job.T, D = np.D, FF = np.FF;
+        const gg::IqCpu& fm = np.fm;
+        const Layer& L0 = *job.L0;
+        const int M = (int) job.exp_ids.size();
+        const auto t_start = std::chrono::steady_clock::now();
+        if (!np.sync.wait_member_x16(sl, 0, job.seq) || cudaEventSynchronize(np.ev_in[sl]) != cudaSuccess) {
+            np.sync.mark_job_failed(sl, job.seq);
+            return;
+        }
+        if (cudaEventSynchronize(np.ev_up[sl]) != cudaSuccess) {   // (the slot's last upload read its pinned rows out)
+            np.sync.mark_job_failed(sl, job.seq);
+            return;
+        }
+        std::vector<int> e2loc((size_t) L0.n_exp, -1);
+        for (int ei = 0; ei < M; ++ei) e2loc[(size_t) job.exp_ids[(size_t) ei]] = ei;
+        int* pos = np.pos_h[sl];
+        float* wts = np.w_h[sl];
+        std::memset(pos, 0xff, (size_t) T * kPicks * sizeof(int));
+        std::vector<int> exp_cnt((size_t) M, 0);
+        const int* ridx = np.ridx_h[sl];
+        const float* rw = np.rw_h[sl];
+        const int ke = L0.k_exp;
+        for (int t = 0; t < T; ++t) {
+            const int base = t * kPicks;
+            for (int i = 0; i < ke; ++i) {
+                const int e = ridx[base + i];
+                if ((unsigned) e < (unsigned) L0.n_exp) {
+                    const int loc = e2loc[(size_t) e];
+                    if (loc >= 0) ++exp_cnt[(size_t) loc];
+                }
+            }
+        }
+        std::vector<int> exp_off((size_t) M + 1, 0);
+        // (the CSR, the compact rows expert-major as run_cpu_prefill_job lays them)
+        for (int ei = 0; ei < M; ++ei) exp_off[(size_t) ei + 1] = exp_off[(size_t) ei] + exp_cnt[(size_t) ei];
+        const int R = exp_off[(size_t) M];
+        if (R == 0) { np.sync.mark_job_ok(sl, job.seq); return; }
+        if (R > np.cap_rows) { np.sync.mark_job_failed(sl, job.seq); return; }   // (a pick over its own cap: stop)
+        for (int ei = 0; ei < M; ++ei) {   // (the blob pointers once, before the pools read them)
+            const int e = job.exp_ids[(size_t) ei];
+            for (int r = 0; r < 3; ++r)
+                if (np_blob(L0, e, r) == nullptr) { np.sync.mark_job_failed(sl, job.seq); return; }
+        }
+        np.nR[sl] = R;
+        std::vector<int> r_tok((size_t) R);
+        std::vector<int> exp_cur(exp_off.begin(), exp_off.begin() + M);
+        std::vector<int> tok_list;
+        tok_list.reserve((size_t) R);
+        std::vector<int> rmap((size_t) T, -1);
+        for (int t = 0; t < T; ++t) {
+            const int base = t * kPicks;
+            for (int i = 0; i < ke; ++i) {
+                const int e = ridx[base + i];
+                if ((unsigned) e >= (unsigned) L0.n_exp) continue;
+                const int loc = e2loc[(size_t) e];
+                if (loc < 0) continue;
+                const int r = exp_cur[(size_t) loc]++;
+                r_tok[(size_t) r] = t;
+                pos[(size_t) base + (size_t) i] = r;
+                wts[(size_t) base + (size_t) i] = rw[base + i];
+                if (rmap[(size_t) t] < 0) {
+                    rmap[(size_t) t] = (int) tok_list.size();
+                    tok_list.push_back(t);
+                }
+            }
+        }
+        const int n_touched = (int) tok_list.size();
+        const size_t gu_stride = std::max(fm.act_bytes, (size_t) D * 4);
+        const size_t d_stride = std::max(fm.h_bytes, (size_t) FF * 4);
+        uint8_t* aq = np.aq_h[sl];
+        uint8_t* hq = aq + (size_t) np.cap_rows * gu_stride;
+        float* hd = np.hd_h[sl];
+        float* y = np.y_h[sl];
+        const uint16_t* x16 = np.x16_h[sl];
+        const float lim = g.lim;
+        // phase 0: the touched tokens' activations, each once - the lane's quantizer on the chunk's F16 rows
+        pools[0]->run(n_touched, [&](int ti) {
+            thread_local std::vector<float> xr;
+            if ((int) xr.size() < D) xr.resize((size_t) D);
+            host_f16_to_f32(x16 + (size_t) tok_list[(size_t) ti] * (size_t) D, xr.data(), D);
+            gg::iq_cpu_quant(fm.gu_act, xr.data(), D, aq + (size_t) ti * gu_stride);
+        });
+        // phase A: gate / up + swiglu, whole rows of FF; one job a band, the rows in groups of the call's most
+        // eight inside it - the band's slice stays the job thread's L2/L3 across its row groups
+        const int RB = std::min(FF, np_getenv_i("DS4_NP_RBAND", 512));
+        const int GB = (FF + RB - 1) / RB;
+        pools[0]->run(M * GB, [&](int j) {
+            const int ei = j / GB, band = j % GB;
+            const int r0 = band * RB, r1 = std::min(FF, r0 + RB);
+            const int e = job.exp_ids[(size_t) ei];
+            const uint8_t* gp = np_blob(L0, e, 0);
+            const uint8_t* up = np_blob(L0, e, 1);
+            if (gp == nullptr || up == nullptr) return;
+            const int er0 = exp_off[(size_t) ei], nr = exp_off[(size_t) ei + 1] - er0;
+            for (int off = 0; off < nr; off += gg::kMxCpuMaxN) {
+                const int n = std::min(gg::kMxCpuMaxN, nr - off);
+                const void* ap[gg::kMxCpuMaxN];
+                float* ff[gg::kMxCpuMaxN];
+                for (int i = 0; i < n; ++i) {
+                    const int r = er0 + off + i;
+                    ap[i] = aq + (size_t) rmap[(size_t) r_tok[(size_t) r]] * gu_stride;
+                    ff[i] = hd + (size_t) r * FF;
+                }
+                gg::iq_cpu_gate_up(fm, gp, up, ap, n, ff, r0, r1, lim);
+            }
+        });
+        // phase B: h as the down's activation type, one row an instance
+        pools[0]->run(R, [&](int r) {
+            gg::iq_cpu_quant(fm.d_act, hd + (size_t) r * FF, FF, hq + (size_t) r * d_stride);
+        });
+        // phase C: down, the rows written straight at their compact index - the combine's pos list finds them there
+        const int RD = std::min(D, np_getenv_i("DS4_NP_RDBAND", 1024));
+        const int DB = (D + RD - 1) / RD;
+        pools[0]->run(M * DB, [&](int j) {
+            const int ei = j / DB, band = j % DB;
+            const int r0 = band * RD, r1 = std::min(D, r0 + RD);
+            const int e = job.exp_ids[(size_t) ei];
+            const uint8_t* dp = np_blob(L0, e, 2);
+            if (dp == nullptr) return;
+            const int er0 = exp_off[(size_t) ei], nr = exp_off[(size_t) ei + 1] - er0;
+            for (int off = 0; off < nr; off += gg::kMxCpuMaxN) {
+                const int n = std::min(gg::kMxCpuMaxN, nr - off);
+                const void* hp[gg::kMxCpuMaxN];
+                float* out[gg::kMxCpuMaxN];
+                for (int i = 0; i < n; ++i) {
+                    const int r = er0 + off + i;
+                    hp[i] = hq + (size_t) r * d_stride;
+                    out[i] = y + (size_t) r * D;
+                }
+                gg::iq_cpu_down(fm, dp, hp, n, out, r0, r1);
+            }
+        });
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t_start).count();
+        np.st_layers.fetch_add(1, std::memory_order_relaxed);
+        np.st_exps.fetch_add(M, std::memory_order_relaxed);
+        np.st_rows.fetch_add(R, std::memory_order_relaxed);
+        np.st_ns.fetch_add(ns, std::memory_order_relaxed);
+        double cur = np.st_saved.load(std::memory_order_relaxed);
+        np.st_saved.store(cur + (double) M * (double) unit(member(L0, 0)), std::memory_order_relaxed);
+        if (ns > 10 * 1000 * 1000 && std::getenv("DS4_NP_VERBOSE") != nullptr)
+            std::fprintf(stderr, "ds4 nprefill: layer %d %lld ms, %d experts, %d rows\n", L0.il, (long long) ns / 1000000,
+                         M, R);
+        np.sync.mark_job_ok(sl, job.seq);
+    }
+
 #if defined(MAYA_USE_HIP)
     // MAYA_DS4_PROMPT_F16=1: the prompt's dense GEMMs FP16 in and FP16 out on gfx103x (RDNA 2), widened in place.  rocBLAS
     // is tuned there only for FP16 out (37.7 TFLOPS on an RX 6900 XT, rocBLAS 5.6); FP16 in, FP32 out is a generic fallback
@@ -9634,6 +10067,18 @@ struct Model::Impl {
         }
         if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
         return ok;
+    }
+
+    // every streamed expert of every trunk layer is a RAM-tier copy (the spec head's staged reads are then only
+    //  memcpys; a file-tier expert would put its read's wait on the device's own thread)
+    bool stream_all_ram() const {
+        for (const Layer& l : L) {
+            if (l.mtp || l.host_list.empty()) continue;
+            if (l.ram.empty()) return false;
+            for (const int e : l.host_list)
+                if (l.ram[(size_t) e] < 0) return false;
+        }
+        return true;
     }
 
     // a device's streamed experts: batches of ring_n / kParts of each of its layers' CPU-lane experts, chunk by chunk
@@ -28798,6 +29243,31 @@ struct Model::Impl {
                 cp->sync.done_seq[sl].store(seq, std::memory_order_release);
             }
         } cpu_slot_guard;
+        // RAII over one native prompt-lane slot: an early return after a job went out must still let the lane's
+        // thread finish and the lead's waits - and free the slot's sequence - before the error unwinds.
+        struct Npg {
+            Group::NativePrefill* np = nullptr;
+            int sl = 0;
+            uint64_t seq = 0;
+            bool active = false;
+            void complete_once() {
+                if (!active) return;
+                active = false;
+                np->sync.done_seq[sl].store(seq, std::memory_order_release);
+            }
+            void handoff() { active = false; }
+            ~Npg() {
+                if (!active || np == nullptr) return;
+                np->sync.mark_abort();
+                int spins = 0;
+                while (np->sync.ready_seq[sl].load(std::memory_order_acquire) < seq) {
+                    if (++spins > 5000) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    else cpu_relax();
+                }
+                np->sync.done_seq[sl].store(seq, std::memory_order_release);
+                active = false;
+            }
+        } npg;
         const int hp_v0 = L0.pv_n + (int) L0.host_list.size();
         const int n_vs = hp_v0 + (hpp ? L0.hp_n : 0);
         const Chunk& c_m0 = *chunks[(size_t) member(L0, 0).dev];
@@ -28849,6 +29319,18 @@ struct Model::Impl {
         const std::vector<int>& moe_s0 = moe_plan.s0;
         const std::vector<int>& moe_na = moe_plan.na;
         const int n_msl = (int) moe_na.size();
+        // DS4_PREFILL_CPU_NATIVE: the whole IQ experts this layer's chunk gives the lane - a deterministic function
+        // of the bounds every member computes the same, so every ring skips exactly the copies the lead replaces.
+        bool np_members_ok = true;
+        for (int m = 0; m < nm; ++m) {
+            const CpuPrefillMember& cm = cp_members[(size_t) m];
+            np_members_ok = np_members_ok && !cm.flow && cm.chunk_cap >= T;
+        }
+        const bool np_ok = np_env() != 0 && grp.np != nullptr && grp.np->ready &&
+                           native_group_ok(L0, nm, T, grp) && np_members_ok && S.skips(wp.k) && !moe_slab_on &&
+                           !do_am_ov && !side && !hpp && !rhp &&
+                           (int) (L0.host_list.size() - (size_t) L0.yc_n) >= 16;
+        const bool np_stage = np_ok && mi == 0;
         std::vector<char> rh_vt;
         unsigned rh_sq = 0;
         bool hp_ran = false;
@@ -29079,6 +29561,27 @@ struct Model::Impl {
                                    (size_t) (t1 - t0) * (size_t) D * 2, cudaMemcpyDeviceToHost, c.ar_aux.s2));
             CK(cudaEventRecord(cp.x16_ev[xsl][mi], c.ar_aux.s2));
             cp.sync.x16_rec_seq[xsl][mi].store(lseq, std::memory_order_release);
+        } else if (np_stage) {
+            // the lane's x16: the chunk's rows F16, whole - the lead's own, every member's x is the same after the
+            // attention's all-reduce. The slot's older job must have read its ridx out (ready) before it goes over.
+            Group::NativePrefill& np = *grp.np;
+            lseq = ++c.cpu_seq;
+            xsl = (int) (lseq & 1u);
+            if (!np.sync.wait_slot_reuse(xsl, lseq) || np.sync.abort.load(std::memory_order_acquire)) {
+                err = "nprefill slot wait aborted";
+                return false;
+            }
+            if (lseq > 2) {
+                int spins = 0;
+                while (np.sync.ready_seq[xsl].load(std::memory_order_acquire) < lseq - 2) {
+                    if (np.sync.abort.load(std::memory_order_acquire)) { err = "nprefill aborted"; return false; }
+                    if (++spins > 2000) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    else cpu_relax();
+                }
+            }
+            CK(cudaEventRecord(np.ev_rec, s));   // (the chunk's x/x16 is on s: let s2 start after it)
+            CK(cudaStreamWaitEvent(c.ar_aux.s2, np.ev_rec, 0));
+            CK(cudaMemcpyAsync(np.x16_h[xsl], c.x16, (size_t) T * (size_t) D * 2, cudaMemcpyDeviceToHost, c.ar_aux.s2));
         }
         bool gate_done = false;
 #if defined(MAYA_USE_HIP)
@@ -29164,6 +29667,18 @@ struct Model::Impl {
             Group::CpuPrefill& cp = *grp.cpre;
             CK(cudaMemcpyAsync(cp.ridx_host[xsl], c.ridx, (size_t) T * kPicks * sizeof(int), cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(cp.rw_host[xsl], c.rw, (size_t) T * kPicks * sizeof(float), cudaMemcpyDeviceToHost, s));
+        }
+        if (np_stage) {
+            // (the routing lands after the record above - ridx/rw are only written further down the stream, so the
+            //  staging stream waits for a second event and takes them there; the slot's older job read them out at
+            //  the x16 wait above: ready(lseq-2) gates both)
+            Group::NativePrefill& np = *grp.np;
+            CK(cudaEventRecord(np.ev_rec, s));
+            CK(cudaStreamWaitEvent(c.ar_aux.s2, np.ev_rec, 0));
+            CK(cudaMemcpyAsync(np.ridx_h[xsl], c.ridx, (size_t) T * kPicks * sizeof(int), cudaMemcpyDeviceToHost, c.ar_aux.s2));
+            CK(cudaMemcpyAsync(np.rw_h[xsl], c.rw, (size_t) T * kPicks * sizeof(float), cudaMemcpyDeviceToHost, c.ar_aux.s2));
+            CK(cudaEventRecord(np.ev_in[xsl], c.ar_aux.s2));
+            np.sync.x16_rec_seq[xsl][0].store(lseq, std::memory_order_release);
         }
         if (c.ev_bounds != nullptr) CK(cudaEventRecord(c.ev_bounds, s));
         // (MAYA_MIXED_HELPER, DS4_RHELPER_PROMPT: the helper's share of the chunk's experts out before the shared expert)
@@ -29333,6 +29848,44 @@ struct Model::Impl {
                     } else {
                         cpu_slot_guard.complete_once();
                     }
+                }
+            }
+            std::vector<int> np_exp;
+            int np_pick = 0;
+            if (np_ok) {
+                np_pick = pick_cpu_experts_native(L0, grp, b, T, S.routed_cpu_skip, mi == 0 ? &np_exp : nullptr);
+                if (np_pick > 0 && mi == 0) {
+                    Group::NativePrefill& np = *grp.np;
+                    npg.np = &np;
+                    npg.sl = xsl;
+                    npg.seq = lseq;
+                    npg.active = true;
+                    std::unique_lock<std::mutex> lk(np.mu);
+                    int spins = 0;
+                    while (np.q.size() >= 2 && !np.quit && !np.sync.abort.load(std::memory_order_relaxed)) {
+                        lk.unlock();
+                        if (++spins > 200) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                        else cpu_relax();
+                        lk.lock();
+                    }
+                    if (np.quit || np.sync.abort.load(std::memory_order_relaxed)) {
+                        npg.active = false;   // (the run is going down: the slot guard has nothing to hand back)
+                    } else {
+                        Group::NativePrefill::Job njob;
+                        njob.sl = xsl;
+                        njob.T = T;
+                        njob.seq = lseq;
+                        njob.L0 = &L0;
+                        njob.exp_ids = std::move(np_exp);
+                        np.q.push_back(std::move(njob));
+                        np.cv.notify_one();
+                    }
+                } else if (np_stage) {
+                    npg.np = grp.np.get();
+                    npg.sl = xsl;
+                    npg.seq = lseq;
+                    npg.active = true;
+                    npg.complete_once();   // (staged for nothing: free the slot's sequence at once)
                 }
             }
             ra_publish(S, L0, wp.k, b);
@@ -29536,6 +30089,39 @@ struct Model::Impl {
         if (hp_ran && !hp_join(*stage, d, c, T, err)) return false;
         if (L0.yc_n > 0 && wp.k + 1 == wp.nk) {
             if (!yc_trigger_restore(di, L0.il, err)) return false;
+        }
+        if (npg.active) {
+            // the lane's answer for this layer: wait its rows, upload them, and let the device add them under the
+            // expert sums' own weights - the same combine the ring's batches' rows go through
+            Group::NativePrefill& np = *grp.np;
+            const int R = np.nR[xsl];
+            int spins = 0;
+            while (np.sync.ready_seq[xsl].load(std::memory_order_acquire) < lseq) {
+                if (np.sync.abort.load(std::memory_order_acquire)) {
+                    npg.handoff();
+                    err = "nprefill job aborted";
+                    return false;
+                }
+                if (++spins > 2000) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                else cpu_relax();
+            }
+            if (np.sync.slot_failed(xsl, lseq)) {
+                npg.handoff();
+                err = "nprefill job failed";
+                return false;
+            }
+            CK(cudaMemcpyAsync(np.y_dev[xsl], np.y_h[xsl], (size_t) R * (size_t) D * 4, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(np.pos_dev[xsl], np.pos_h[xsl], (size_t) T * kPicks * sizeof(int), cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(np.w_dev[xsl], np.w_h[xsl], (size_t) T * kPicks * sizeof(float), cudaMemcpyHostToDevice, s));
+            if (xsum)
+                moe_combine_x(c.acc64, np.y_dev[xsl], np.pos_dev[xsl], np.w_dev[xsl], T, L0.k_exp, 0, R, D, s);
+            else
+                moe_combine(c.acc, np.y_dev[xsl], np.pos_dev[xsl], np.w_dev[xsl], T, L0.k_exp, 0, R, D, s);
+            CK(cudaEventRecord(np.ev_up[xsl], s));
+            np.sync.done_seq[xsl].store(lseq, std::memory_order_release);
+            npg.active = false;
+            if (std::getenv("DS4_NP_VERBOSE") != nullptr)
+                std::fprintf(stderr, "ds4 nprefill: layer %d rows %d combined\n", L0.il, R);
         }
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
         if (nm > 1) {
@@ -30098,6 +30684,14 @@ struct Model::Impl {
         }();
         const bool shallow = sur > 0 && n_l > 0 &&
                              ((size_t) c.ring_n * 2 * n_l < cold || (skip_heat && c.stage == nullptr && !c.flow && cold > 0));
+        // DS4_SPEC_HEAD_RAM=1: the same head for a TP group that stages its copies through the readers' slots -
+        //  legal when every streamed expert is a RAM copy: the reads are then memcpys of a few ms a batch, not file
+        //  waits, and the link runs through the layer's attention instead of idling until the routing lands.
+        static const bool spec_head_ram = [] {
+            const char* e = std::getenv("DS4_SPEC_HEAD_RAM");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        const bool ram_stream = spec_head_ram && stream_all_ram();
         S.skip_k.assign((size_t) nk, 0);
         S.spec_k.assign((size_t) nk, 0);
         // (MAYA_DS4_SPEC_HEAD=0: a shallow ring's chunks wait for each layer's routing before any of its copies, as
@@ -30111,7 +30705,7 @@ struct Model::Impl {
         for (int k = 0; k < nk && !c.flow; ++k) {
             const bool few = run.T[(size_t) k] <= sur;
             S.skip_k[(size_t) k] = shallow || few;
-            S.spec_k[(size_t) k] = spec_head && shallow && !few && c.stage == nullptr;
+            S.spec_k[(size_t) k] = spec_head && shallow && !few && (c.stage == nullptr || ram_stream);
             if (S.spec_k[(size_t) k] && !c.spec_said) {
                 c.spec_said = true;
                 std::fprintf(stderr, "ds4: CUDA%d prompt copies: a layer's first %d experts go out before its routing "
@@ -33470,11 +34064,18 @@ struct Model::Impl {
         for (auto& G : groups) {
             if (G.cpre) G.cpre->drain();
             if (G.hred) G.hred->drain();
+            if (G.np) G.np->drain();
             const bool need_ar_reset = need_chunk_reset_flag() || (G.hred && G.hred->failed()) ||
                                        (G.cpre && G.cpre->sync.failed.load(std::memory_order_acquire)) ||
+                                       (G.np && G.np->sync.failed.load(std::memory_order_acquire)) ||
                                        (G.ix_sync && G.ix_sync->is_aborted());
             if (G.cpre) {
                 G.cpre->sync.reset_run();
+                for (int di : G.mem)
+                    if ((size_t) di < chunks.size() && chunks[(size_t) di] != nullptr) chunks[(size_t) di]->cpu_seq = 0;
+            }
+            if (G.np && !G.cpre) {
+                G.np->sync.reset_run();
                 for (int di : G.mem)
                     if ((size_t) di < chunks.size() && chunks[(size_t) di] != nullptr) chunks[(size_t) di]->cpu_seq = 0;
             }
