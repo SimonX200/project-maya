@@ -29855,7 +29855,10 @@ struct Model::Impl {
             int np_pick = 0;
             if (np_ok) {
                 np_pick = pick_cpu_experts_native(L0, grp, b, T, S.routed_cpu_skip, mi == 0 ? &np_exp : nullptr);
-                if (np_pick > 0 && mi == 0) {
+                // DS4_NP_NOJOB=1 (diagnostic): the skip is marked but no job runs - separates what dropping the
+                // experts' copies and GPU compute brings from what the lane's work and join cost. Answers are wrong.
+                static const bool np_nojob = np_getenv_i("DS4_NP_NOJOB", 0) != 0;
+                if (np_pick > 0 && mi == 0 && !np_nojob) {
                     Group::NativePrefill& np = *grp.np;
                     npg.np = &np;
                     npg.sl = xsl;
