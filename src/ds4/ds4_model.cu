@@ -30699,6 +30699,13 @@ struct Model::Impl {
             return e != nullptr && std::atoi(e) != 0;
         }();
         const bool ram_stream = spec_head_ram && stream_all_ram();
+        // DS4_SPEC_HEAD_PICK=1: let the head run even for the chunks that stream only their picks (few, with
+        //  DS4_SKIP_UNPICKED's row threshold at INT_MAX) - the head's first blobs copy blind, the rest of the layer
+        //  still streams only what routed. DS4_SPEC_PARTS caps how many of a layer's blobs go out before routing.
+        static const bool spec_head_pick = [] {
+            const char* e = std::getenv("DS4_SPEC_HEAD_PICK");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
         S.skip_k.assign((size_t) nk, 0);
         S.spec_k.assign((size_t) nk, 0);
         // (MAYA_DS4_SPEC_HEAD=0: a shallow ring's chunks wait for each layer's routing before any of its copies, as
@@ -30712,7 +30719,8 @@ struct Model::Impl {
         for (int k = 0; k < nk && !c.flow; ++k) {
             const bool few = run.T[(size_t) k] <= sur;
             S.skip_k[(size_t) k] = shallow || few;
-            S.spec_k[(size_t) k] = spec_head && shallow && !few && (c.stage == nullptr || ram_stream);
+            S.spec_k[(size_t) k] = spec_head && shallow &&
+                                    (c.stage == nullptr ? !few : (ram_stream && (!few || spec_head_pick)));
             if (S.spec_k[(size_t) k] && !c.spec_said) {
                 c.spec_said = true;
                 std::fprintf(stderr, "ds4: CUDA%d prompt copies: a layer's first %d experts go out before its routing "
