@@ -2826,6 +2826,9 @@ struct Model::Impl {
     mutable std::mutex pf_mu;
     std::condition_variable pf_cv;
     mutable std::vector<std::pair<const void*, size_t>> pf_q;
+    // pf_q's length out of the lock: the idle hook's fast path (48 workers ask it every spin round; taking pf_mu
+    // each time ping-ponged the line between every CCD's L3 for a queue that is empty in almost every round)
+    mutable std::atomic<size_t> pf_pending_{0};
     // Windows only: the in-place experts' pages this process's own reads bring into its working set (the CPU lane's
     // computes, the lookahead's prefetches) are counted in use until trimmed, unlike Linux where the same pages sit in
     // the page cache and count as available - a long decode on a warm-capped pack drains every free GiB that way
@@ -19779,15 +19782,17 @@ struct Model::Impl {
     // one range for an idle worker (thread-safe: the queue under pf_mu); false when the queue is empty or quitting
     bool lane_idle_work() const {
         if (!lane_idle_on() || quit.load(std::memory_order_relaxed)) return false;
+        if (pf_pending_.load(std::memory_order_relaxed) == 0) return false;   // (the fast path the spin takes every round)
         // (C11: while one CCD call runs, its groups hold these CPUs - the stock workers sleep then, and the
         //  dedicated prefetch thread drains the queue (it runs whenever the CCD lane can take a call))
         if (ccd_busy_.load(std::memory_order_acquire)) return false;
         std::pair<const void*, size_t> r;
         {
             std::lock_guard<std::mutex> lk(pf_mu);
-            if (pf_q.empty()) return false;
+            if (pf_q.empty()) { pf_pending_.store(0, std::memory_order_relaxed); return false; }   // (a prefetch-thread swap beat us)
             r = pf_q.back();
             pf_q.pop_back();
+            pf_pending_.store(pf_q.size(), std::memory_order_relaxed);
         }
         if (r.first != nullptr && r.second != 0) {
             std::vector<std::pair<const void*, size_t>> one{r};
@@ -19804,6 +19809,7 @@ struct Model::Impl {
                 pf_cv.wait(lk, [&] { return quit.load(std::memory_order_relaxed) || !pf_q.empty(); });
                 if (quit.load(std::memory_order_relaxed)) return;
                 b.swap(pf_q);
+                pf_pending_.store(0, std::memory_order_relaxed);
             }
             os::prefetch_cold(b);   // (the resident ones would only cost the page walk)
             b.clear();
@@ -19886,6 +19892,7 @@ struct Model::Impl {
         {
             std::lock_guard<std::mutex> lk(pf_mu);
             pf_q.insert(pf_q.end(), pf_want.begin(), pf_want.end());
+            pf_pending_.store(pf_q.size(), std::memory_order_relaxed);
         }
         if (lane_idle_on() && !pools.empty()) {
             for (auto& pl : pools)

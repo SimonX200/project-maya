@@ -64,7 +64,15 @@ public:
     /// calls the idle hook once, so it must be set at construction or nothing wakes
     void poke_idle() {
         idle_gen_.fetch_add(1, std::memory_order_release);
-        cv_.notify_all();
+        // (store -> load like start()'s generation hand-off: a worker that went "predicate false" a moment ago is
+        //  found by sleeping_ - read it before the increment were visible to it, and a notify_all with no sleeper
+        //  is lost.  The worker re-checks the predicate under mu_ after sleeping_, so an increment that predates
+        //  our load of sleeping_ is seen there and it never sleeps)
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> slk(mu_);
+            cv_.notify_all();
+        }
     }
 
     /// One batch at a time: the pool has one batch's state (fn_, n_, done_), so a second thread's run() or start()

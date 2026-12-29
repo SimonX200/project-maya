@@ -403,5 +403,21 @@ int main(int argc, char** argv) {
         if (failures.load()) return 1;
         std::printf("ds4_pool_test: idle hook + spin setter ok\n");
     }
+    {   // C4 wake-safety smoke: a worker that already slept must come back for every single poke
+        std::atomic<int> idle_calls{0};
+        maya::ds4::Pool p(4, {}, 100, [&]() {   // spin 100 us: between the pokes the workers always sleep
+            idle_calls.fetch_add(1, std::memory_order_relaxed);
+            return false;                       // never keep spinning: every hook run in a round came from that poke
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // they settle into the sleep
+        for (int round = 0; round < 200; ++round) {
+            const int before = idle_calls.load(std::memory_order_relaxed);
+            p.poke_idle();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (idle_calls.load(std::memory_order_relaxed) == before) { fail("a poke while asleep woke nobody", round, 0); break; }
+        }
+        if (failures.load()) return 1;
+        std::printf("ds4_pool_test: poke_idle wake smoke ok\n");
+    }
     return 0;
 }
