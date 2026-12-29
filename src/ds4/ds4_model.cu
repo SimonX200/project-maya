@@ -9220,9 +9220,10 @@ struct Model::Impl {
     }
     const uint8_t* np_blob(const Layer& l, int e, int r) const { return mx_part_ptr(l, e, r, 0); }
     bool native_layer_static_ok(const Layer& L0) const {
-        if (L0.mtp || L0.host_list.empty() || L0.packed_host || L0.n_cls > 1 ||
-            L0.lay.fmt != fq::kFmtFITQ || L0.k_exp > kPicks) return false;
-        return gg::expert_type(L0.lay, 0) == np_fm_tg && gg::expert_type(L0.lay, 2) == np_fm_td;
+        if (L0.mtp || L0.host_list.empty() || L0.packed_host || L0.n_cls > 1 || L0.k_exp > kPicks) return false;
+        const int t0 = gg::expert_type(L0.lay, 0), t2 = gg::expert_type(L0.lay, 2);
+        if (t0 == gg::kTypeMXFP4 || t2 == gg::kTypeMXFP4) return false;   // (v1: no mixed MXFP4/IQ roles)
+        return t0 == np_fm_tg && t2 == np_fm_td;
     }
     void init_native_prefill() {
         if (!native_prefill_enabled()) return;
@@ -9232,7 +9233,7 @@ struct Model::Impl {
         std::string ferr;
         int tg = -1, td = -1;
         for (const Layer& l : L) {
-            if (l.mtp || l.k_exp <= 0 || l.lay.fmt != fq::kFmtFITQ) continue;
+            if (l.mtp || l.k_exp <= 0 || gg::expert_type(l.lay, 0) == gg::kTypeMXFP4) continue;
             tg = gg::expert_type(l.lay, 0);
             td = gg::expert_type(l.lay, 2);
             break;
