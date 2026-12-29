@@ -29254,6 +29254,9 @@ struct Model::Impl {
             void complete_once() {
                 if (!active) return;
                 active = false;
+                // (no job will ever run on this sequence: publish it as ready too - the next layer's staging waits
+                //  ready_seq before overwriting the slot's pinned routing, and only a job's end would move it)
+                np->sync.ready_seq[sl].store(seq, std::memory_order_release);
                 np->sync.done_seq[sl].store(seq, std::memory_order_release);
             }
             void handoff() { active = false; }
