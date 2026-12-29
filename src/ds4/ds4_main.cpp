@@ -65,6 +65,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -463,10 +464,19 @@ static int stat_log_mode() {
 }
 
 // one STAT line to stderr as DS4_STAT_LOG asks it: `final` marks the lines that close a decode (the serial request's
-// end, the --parallel idle close); mode 1 mirrors every line, mode 2 only the final ones
+// end, the --parallel idle close); mode 1 mirrors every line, mode 2 only the final ones.  The mirror carries a UTC
+// second stamp (the same clock the server's "[strata] YYYY-MM-DD HH:MM" lines use - the engine's own lines had none,
+// so a long run's STAT block could not be cut into request windows); stdout keeps its exact bytes.
 static void stat_log(const std::string& line, bool final) {
     const int mode = stat_log_mode();
-    if (mode == 1 || (mode == 2 && final)) std::fprintf(stderr, "%s\n", line.c_str());
+    if (mode != 1 && !(mode == 2 && final)) return;
+    char ts[20];
+    const std::time_t now = std::time(nullptr);
+    std::tm tm {};
+    if (gmtime_r(&now, &tm) != nullptr && std::strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tm) > 0)
+        std::fprintf(stderr, "[%s] %s\n", ts, line.c_str());
+    else
+        std::fprintf(stderr, "%s\n", line.c_str());   // (a clock that will not answer is no reason to lose the line)
 }
 
 // DS4_DRAFT_COST=1 (MAYA_DS4_DRAFT_COST): DSpark's window by what a verified row costs on this PC, in place of the
