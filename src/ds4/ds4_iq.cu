@@ -3713,23 +3713,62 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 // on every device (and a destroyed stream's handle may come back on another)
 struct LightBuf {
     static constexpr int kActRing = 16;
+    int device = -1;
     int8_t* q = nullptr;
     float* d = nullptr;
     int* act_d = nullptr;
     int* act_h = nullptr;
+    cudaEvent_t act_ev[kActRing] = {};
+    bool act_armed[kActRing] = {};
     int act_slot = 0;
     size_t cap = 0;
     size_t failed_need = 0;   // (the size whose allocation failed: throttle retries; 0: none; the GEMM tiles take the sets)
     unsigned retries = 0;
+
+    LightBuf() = default;
+    LightBuf(const LightBuf&) = delete;
+    LightBuf& operator=(const LightBuf&) = delete;
+    ~LightBuf() {
+        if (device < 0) return;
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) return;
+        release();
+        if (prev != device) (void) cudaSetDevice(prev);
+    }
+    void release() {
+        // Free old buffers and events keeping their errors to themselves; a failed runtime call leaves a sticky
+        // error that every later check() in the engine would otherwise report as its own.
+        for (int i = 0; i < kActRing; ++i) {
+            if (act_armed[i] && act_ev[i] != nullptr) {
+                if (cudaEventSynchronize(act_ev[i]) != cudaSuccess) (void) cudaGetLastError();
+            }
+            if (act_ev[i] != nullptr) {
+                if (cudaEventDestroy(act_ev[i]) != cudaSuccess) (void) cudaGetLastError();
+            }
+            act_ev[i] = nullptr;
+            act_armed[i] = false;
+        }
+        if (q != nullptr && cudaFree(q) != cudaSuccess) (void) cudaGetLastError();
+        if (d != nullptr && cudaFree(d) != cudaSuccess) (void) cudaGetLastError();
+        if (act_d != nullptr && cudaFree(act_d) != cudaSuccess) (void) cudaGetLastError();
+        if (act_h != nullptr && cudaFreeHost(act_h) != cudaSuccess) (void) cudaGetLastError();
+        q = nullptr;
+        d = nullptr;
+        act_d = nullptr;
+        act_h = nullptr;
+        act_slot = 0;
+        cap = 0;
+    }
 };
 struct LightCompact {
     const int* act_d = nullptr;
     int n4 = 0, n8 = 0, n16 = 0;
     bool on = false;
 };
-std::mutex g_lmu;
-std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
 LightBuf* light_buf(cudaStream_t s, int k) {
+    // Function-local statics so g_light is constructed after GPU runtime singletons and destroyed before them.
+    static std::mutex g_lmu;
+    static std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
     std::lock_guard<std::mutex> lk(g_lmu);
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -3755,44 +3794,28 @@ LightBuf* light_buf(cudaStream_t s, int k) {
                 return nullptr;
             }
         }
-        // (free the old buffers keeping their errors to themselves; a failed cudaMalloc leaves a sticky error that
-        //  every later check() in the engine would otherwise report as its own)
-        if (b.q != nullptr) {
-            const cudaError_t e = cudaFree(b.q);
-            if (e != cudaSuccess) (void) cudaGetLastError();
-        }
-        if (b.d != nullptr) {
-            const cudaError_t e = cudaFree(b.d);
-            if (e != cudaSuccess) (void) cudaGetLastError();
-        }
-        if (b.act_d != nullptr) {
-            const cudaError_t e = cudaFree(b.act_d);
-            if (e != cudaSuccess) (void) cudaGetLastError();
-        }
-        if (b.act_h != nullptr) {
-            const cudaError_t e = cudaFreeHost(b.act_h);
-            if (e != cudaSuccess) (void) cudaGetLastError();
-        }
-        b.q = nullptr;
-        b.d = nullptr;
-        b.act_d = nullptr;
-        b.act_h = nullptr;
-        b.act_slot = 0;
-        b.cap = 0;
+        b.release();
         int8_t* q = nullptr;
         float* d = nullptr;
         int* act_d = nullptr;
         int* act_h = nullptr;
+        cudaEvent_t ev[LightBuf::kActRing] = {};
         cudaError_t e = cudaMalloc(&q, need);
         if (e == cudaSuccess) e = cudaMalloc(&d, dbytes);
         if (e == cudaSuccess) e = cudaMalloc(&act_d, act_bytes);
         if (e == cudaSuccess) e = cudaMallocHost(&act_h, act_bytes);
+        for (int i = 0; e == cudaSuccess && i < LightBuf::kActRing; ++i) {
+            e = cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming);
+        }
         if (e != cudaSuccess) {
             (void) cudaGetLastError();   // (clear the failed call's sticky error)
-            if (q != nullptr) cudaFree(q);
-            if (d != nullptr) cudaFree(d);
-            if (act_d != nullptr) cudaFree(act_d);
-            if (act_h != nullptr) cudaFreeHost(act_h);
+            for (int i = 0; i < LightBuf::kActRing; ++i) {
+                if (ev[i] != nullptr) (void) cudaEventDestroy(ev[i]);
+            }
+            if (q != nullptr) (void) cudaFree(q);
+            if (d != nullptr) (void) cudaFree(d);
+            if (act_d != nullptr) (void) cudaFree(act_d);
+            if (act_h != nullptr) (void) cudaFreeHost(act_h);
             (void) cudaGetLastError();   // (the GEMM tiles' check() must not see a cleanup error either)
             b.failed_need = need;
             b.retries = 0;
@@ -3804,10 +3827,16 @@ LightBuf* light_buf(cudaStream_t s, int k) {
             }
             return nullptr;
         }
+        b.device = dev;
         b.q = q;
         b.d = d;
         b.act_d = act_d;
         b.act_h = act_h;
+        for (int i = 0; i < LightBuf::kActRing; ++i) {
+            b.act_ev[i] = ev[i];
+            b.act_armed[i] = false;
+        }
+        b.act_slot = 0;
         b.cap = need;
         b.failed_need = 0;
         b.retries = 0;
@@ -3946,12 +3975,20 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
             if (n_act == 0) return true;
             const int slot = b->act_slot;
             b->act_slot = (slot + 1) % LightBuf::kActRing;
+            if (b->act_armed[slot] && b->act_ev[slot] != nullptr) {
+                const cudaError_t se = cudaEventSynchronize(b->act_ev[slot]);
+                b->act_armed[slot] = false;
+                if (se != cudaSuccess) return false;
+            }
             int* dst_h = b->act_h + (size_t) slot * kLightMaxExp;
             int* dst_d = b->act_d + (size_t) slot * kLightMaxExp;
             if (n4 > 0) std::memcpy(dst_h, e4, sizeof(int) * (size_t) n4);
             if (n8 > 0) std::memcpy(dst_h + n4, e8, sizeof(int) * (size_t) n8);
             if (n16 > 0) std::memcpy(dst_h + n4 + n8, e16, sizeof(int) * (size_t) n16);
             if (cudaMemcpyAsync(dst_d, dst_h, sizeof(int) * (size_t) n_act, cudaMemcpyHostToDevice, s) == cudaSuccess) {
+                if (b->act_ev[slot] != nullptr && cudaEventRecord(b->act_ev[slot], s) == cudaSuccess) {
+                    b->act_armed[slot] = true;
+                }
                 lc.act_d = dst_d;
                 lc.n4 = n4;
                 lc.n8 = n8;
