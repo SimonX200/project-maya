@@ -372,7 +372,13 @@ def split_ple(g: Gguf, kv: dict):
     if not ple:
         return
     name, typ, dims, off = ple[0]
-    layers, rows = kv.get("%s.engram.layers" % a, []), kv.get("%s.engram.num_embeddings" % a, [])
+    layers, rows = list(kv.get("%s.engram.layers" % a, [])), list(kv.get("%s.engram.num_embeddings" % a, []))
+    if not rows:   # (a quant's header without num_embeddings: a layer's rows are the sum of its primes)
+        primes = list(kv.get("%s.engram.primes" % a, []))
+        ngram, heads = kv.get("%s.engram.max_ngram_size" % a), kv.get("%s.engram.head_count" % a)
+        cols = (ngram - 1) * heads if ngram and heads else 0
+        if cols > 0 and len(primes) == len(layers) * cols:
+            rows = [sum(primes[i * cols:(i + 1) * cols]) for i in range(len(layers))]
     if len(dims) != 2 or typ not in TYPES or len(rows) != len(layers) or sum(rows) != dims[1]:
         raise SystemExit("%s: %s %s does not split in the Engram layers %s of %s rows" % (g.path.name, name, dims, layers,
                                                                                          rows))

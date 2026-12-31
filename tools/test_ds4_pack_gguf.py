@@ -18,7 +18,7 @@ PACK = HERE / "ds4" / "pack_gguf.py"
 ARCH = "deepseek41"
 
 # ggml type -> (values a block, bytes a block)
-BLOCK = {0: (1, 4), 8: (32, 34), 14: (256, 210), 20: (32, 18), 30: (1, 2)}
+BLOCK = {0: (1, 4), 8: (32, 34), 14: (256, 210), 20: (32, 18), 30: (1, 2), 43: (32, 33)}
 D, HD, ROWS = 256, 256, 64
 
 
@@ -34,7 +34,7 @@ def write_gguf(path: pathlib.Path, kv: dict, tensors: list):
         if t == 9:
             at, items = v
             return struct.pack("<IQ", at, len(items)) + b"".join(val(at, x) for x in items)
-        return struct.pack("<" + {4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q"}[t], v)
+        return struct.pack("<" + {2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q"}[t], v)
 
     head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv))
     for k, (t, v) in kv.items():
@@ -209,6 +209,28 @@ class PackGgufEngramTest(unittest.TestCase):
             self.assertEqual((dt, fi, nb, shape), ("IQ4_NL", 1, (HD * ROWS // 32) * 18, [ROWS, HD]))
             self.assertEqual(tensors["layers.1.engram.wkv.weight"][1], 0)
             self.assertEqual(hashlib.sha256((out / "engram.bin").read_bytes()).hexdigest(), base_engram_sha)
+
+    def test_bare_mxfp8_table_splits_without_num_embeddings(self):
+        # A Maya quant's header carries layers, primes and offsets but no engram.num_embeddings; the table file is a
+        # bare per_layer_token_embd tensor (unsloth's engram/*.gguf_file, no metadata).  The rows are the primes' sum.
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = self.make_two_shard_model(root)
+            kv = base_kv(split_count=2)
+            del kv[ARCH + ".engram.num_embeddings"]
+            kv[ARCH + ".engram.primes"] = (9, (11, [17, 17, 13, 17]))   # cols = (3 - 1) * 2, sum 64 = ROWS
+            kv[ARCH + ".engram.offsets"] = (9, (11, [0, 17, 34, 47]))
+            write_gguf(m / "model-00001-of-00002.gguf", kv, trunk_tensors())
+            eg = root / "engram" / "DeepSeek-Engram-MXFP8.gguf_file"
+            write_gguf(eg, {"split.no": (2, 0), "split.count": (2, 1)},
+                       [("per_layer_token_embd.weight", 43, [HD, ROWS])])
+            out = root / "pack-mxfp8"
+            p = run_pack("--model", str(m), "--engram", str(eg), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            files, tensors = parse_tensors_txt(out / "tensors.txt")
+            self.assertEqual(files, {0: "model-00001-of-00002.gguf", 1: "../engram/DeepSeek-Engram-MXFP8.gguf_file"})
+            dt, fi, _off, nb, shape = tensors["layers.1.engram.embed.weight"]
+            self.assertEqual((dt, fi, nb, shape), ("MXFP8", 1, ROWS * HD // 32 * 33, [ROWS, HD]))
 
     def test_directory_engram_replaces_existing(self):
         with tempfile.TemporaryDirectory() as d:
