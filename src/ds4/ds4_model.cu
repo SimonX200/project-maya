@@ -1637,7 +1637,9 @@ struct Group {
             std::vector<int> exp_ids;   // (picked experts, the host_list order's ascending rows)
         };
         std::deque<Job> q;
-        bool have = false, quit = false, busy = false;
+        std::atomic<int> q_n{0};        // (queued jobs; the worker polls it while spinning, without the mutex)
+        bool have = false, busy = false;
+        std::atomic<bool> quit{false};
         std::thread worker;
         int nR[2] = {0, 0};             // (the worker's row count, published before ready_seq)
         std::atomic<long long> st_layers{0}, st_exps{0}, st_rows{0}, st_ns{0}, st_wake{0};
@@ -1650,7 +1652,7 @@ struct Group {
             sync.mark_abort();
             {
                 std::lock_guard<std::mutex> lk(mu);
-                quit = true;
+                quit.store(true, std::memory_order_release);
             }
             cv.notify_all();
             if (worker.joinable()) worker.join();
@@ -9416,11 +9418,30 @@ struct Model::Impl {
         for (;;) {
             Group::NativePrefill::Job job;
             {
+                // (DS4_LANE_SPIN_US: the lane's wait for its next job spins up to the lane's idle budget before
+                //  sleeping on the condvar - the same value its pool workers use; abort cuts the spin at once)
+                const int spin_us = lane_spin_us();
+                const auto t0 = std::chrono::steady_clock::now();
+                unsigned spin = 0;
+                while (!raw->quit.load(std::memory_order_acquire) &&
+                       raw->q_n.load(std::memory_order_acquire) == 0 &&
+                       !raw->sync.abort.load(std::memory_order_acquire)) {
+                    cpu_relax();
+                    if ((++spin & 0xffu) == 0 &&
+                        std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us))
+                        break;
+                }
                 std::unique_lock<std::mutex> lk(raw->mu);
-                raw->cv.wait(lk, [&] { return raw->quit || !raw->q.empty(); });
-                if (raw->q.empty()) return;
+                if (raw->q.empty()) {
+                    if (raw->quit.load(std::memory_order_acquire)) return;
+                    raw->cv.wait(lk, [&] {
+                        return raw->quit.load(std::memory_order_acquire) || !raw->q.empty();
+                    });
+                    if (raw->q.empty()) return;
+                }
                 job = std::move(raw->q.front());
                 raw->q.pop_front();
+                raw->q_n.fetch_sub(1, std::memory_order_relaxed);
                 raw->busy = true;
             }
             if (!raw->sync.abort.load(std::memory_order_acquire))
@@ -29932,6 +29953,7 @@ struct Model::Impl {
                         njob.L0 = &L0;
                         njob.exp_ids = std::move(np_exp);
                         np.q.push_back(std::move(njob));
+                        np.q_n.fetch_add(1, std::memory_order_release);
                         np.cv.notify_one();
                     }
                 } else if (np_stage) {
